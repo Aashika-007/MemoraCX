@@ -56,7 +56,10 @@ function getValidatedHindsightBaseUrl(): string | null {
   if (!raw) return null;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const allowHttp = process.env.NODE_ENV !== 'production';
+    if (parsed.protocol !== 'https:' && !(allowHttp && parsed.protocol === 'http:')) {
+      return null;
+    }
     if (parsed.username || parsed.password) return null;
     if (isPrivateOrMetadataHost(parsed.hostname)) return null;
     return raw.replace(/\/+$/, '');
@@ -302,10 +305,7 @@ export async function recallFromHindsight(
     return {
       source: 'firestore-isolated',
       ...local,
-      warning:
-        err instanceof Error
-          ? `Hindsight API unavailable (${err.message}); used isolated Firestore bank fallback.`
-          : 'Hindsight API unavailable; used isolated Firestore bank fallback.',
+      warning: 'External memory service unavailable; used isolated Firestore bank fallback.',
     };
   }
 }
@@ -356,15 +356,15 @@ export async function retainToHindsight(
       return {
         retained: false,
         provider: 'hindsight-live',
-        error: `Hindsight retain returned HTTP ${res.status}`,
+        error: `Memory sync returned HTTP ${res.status}.`,
       };
     }
     return { retained: true, provider: 'hindsight-live' };
-  } catch (err) {
+  } catch {
     return {
       retained: false,
       provider: 'hindsight-live',
-      error: err instanceof Error ? err.message : 'Unable to reach Hindsight retain API',
+      error: 'Unable to reach external memory service.',
     };
   }
 }

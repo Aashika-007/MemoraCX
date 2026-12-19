@@ -61,6 +61,9 @@ interface ConversationsViewProps {
       bankId: string;
       latencyMs: number;
       recallSource: string;
+      tokensUsed?: number;
+      autoCategory?: ConversationCategory;
+      insufficientKnowledge?: boolean;
       extraction?: AiRespondResult['extraction'];
     }
   ) => void;
@@ -196,6 +199,14 @@ export function ConversationsView({
       });
 
       setLastTrace(result);
+      if (
+        onUpdateMeta &&
+        result.autoCategory &&
+        result.autoCategory !== 'General' &&
+        (!activeConversation.category || activeConversation.category === 'General')
+      ) {
+        onUpdateMeta(activeConversation.id, { category: result.autoCategory });
+      }
       onSendMessage(
         activeConversation.id,
         text,
@@ -207,6 +218,9 @@ export function ConversationsView({
           bankId: result.bankId,
           latencyMs: result.latencyMs,
           recallSource: result.recallSource,
+          tokensUsed: result.estimatedTokens,
+          autoCategory: result.autoCategory,
+          insufficientKnowledge: result.insufficientKnowledge,
           extraction: result.extraction,
         }
       );
@@ -425,6 +439,8 @@ export function ConversationsView({
                       >
                         <option value="Billing">Billing</option>
                         <option value="Technical">Technical</option>
+                        <option value="Product">Product</option>
+                        <option value="Account">Account</option>
                         <option value="Orders">Orders</option>
                         <option value="Compliance">Compliance</option>
                         <option value="General">General</option>
@@ -640,6 +656,26 @@ export function ConversationsView({
                     <p className="mt-1.5 text-[11px] text-[#75849a]">
                       Temporary context only: {lastTrace.extraction.reason}
                     </p>
+                  )}
+
+                  {lastTrace.insufficientKnowledge && onUpdateMeta && !activeConversation.handoffRequested && (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#fcd34d]/30 bg-[#fcd34d]/10 px-3 py-2 text-[11px] text-[#fde68a]">
+                      <span>
+                        Limited verified KB coverage for this query — consider transferring to a human specialist.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateMeta(activeConversation.id, {
+                            handoffRequested: true,
+                            handoffAgent: 'Tier-2 Specialist',
+                          })
+                        }
+                        className="chrome-focus rounded-md border border-[#fcd34d]/40 bg-[#fcd34d]/15 px-2.5 py-1 font-medium text-[#fef08a] hover:bg-[#fcd34d]/25 shrink-0"
+                      >
+                        Escalate now
+                      </button>
+                    </div>
                   )}
 
                   {lastTrace.warnings.length > 0 && (

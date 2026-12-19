@@ -20,14 +20,20 @@ import {
   formatBytes,
   retrieveKnowledgeChunks,
 } from '../lib/knowledgeEngine';
+import {
+  indexKnowledgeDocument,
+  searchKnowledgeVectorIndex,
+  type KbVectorSearchMatch,
+} from '../lib/aiClient';
 import { MagneticButton, TiltGlassCard } from './MotionPrimitives';
 
 interface KnowledgeBaseViewProps {
   docs: KnowledgeDoc[];
   adminEmail?: string | null;
-  onAddDoc: (doc: KnowledgeDoc) => Promise<void> | void;
-  onReindexDoc: (docId: string) => void;
+  onAddDoc: (doc: KnowledgeDoc, rawFile?: File | null) => Promise<void> | void;
+  onReindexDoc: (docId: string, updated?: Partial<KnowledgeDoc>) => Promise<void> | void;
   onDeleteDoc: (docId: string) => void;
+  onLogKbRetrieval?: (query: string, matchCount: number, latencyMs: number, provider: string) => void;
 }
 
 const CATEGORIES: Array<'All' | KnowledgeCategory> = [
@@ -45,6 +51,7 @@ export function KnowledgeBaseView({
   onAddDoc,
   onReindexDoc,
   onDeleteDoc,
+  onLogKbRetrieval,
 }: KnowledgeBaseViewProps) {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<'All' | KnowledgeCategory>('All');
@@ -52,6 +59,13 @@ export function KnowledgeBaseView({
   const [uploadOpen, setUploadOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [retrievalQuery, setRetrievalQuery] = useState('');
+  const [vectorSearching, setVectorSearching] = useState(false);
+  const [vectorResults, setVectorResults] = useState<{
+    query: string;
+    matches: KbVectorSearchMatch[];
+    provider: string;
+    latencyMs: number;
+  } | null>(null);
 
   // Upload composer state
   const [draftTitle, setDraftTitle] = useState('');
@@ -60,8 +74,11 @@ export function KnowledgeBaseView({
   const [draftCategory, setDraftCategory] = useState<KnowledgeCategory>('Policies');
   const [draftSizeBytes, setDraftSizeBytes] = useState(0);
   const [draftText, setDraftText] = useState('');
+  const [draftRawFile, setDraftRawFile] = useState<File | null>(null);
   const [extractNote, setExtractNote] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const [reindexingId, setReindexingId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredDocs = useMemo(() => {
@@ -99,9 +116,46 @@ export function KnowledgeBaseView({
     [retrievalQuery, docs]
   );
 
+  const handleRunVectorSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = retrievalQuery.trim();
+    if (!q || docs.length === 0) return;
+    setVectorSearching(true);
+    try {
+      const res = await searchKnowledgeVectorIndex(q, docs, 4);
+      setVectorResults({
+        query: q,
+        matches: res.matches,
+        provider: res.embeddingProvider,
+        latencyMs: res.latencyMs,
+      });
+      onLogKbRetrieval?.(q, res.matches.length, res.latencyMs, res.embeddingProvider);
+    } catch {
+      const localMatches = retrieveKnowledgeChunks(q, docs, 4).map((m) => ({
+        docId: m.doc.id,
+        docTitle: m.doc.title,
+        category: m.doc.category,
+        chunkId: m.chunk.id,
+        heading: m.chunk.heading,
+        text: m.chunk.text,
+        score: m.score,
+        embeddingProvider: 'local-lexical-fallback',
+      }));
+      setVectorResults({
+        query: q,
+        matches: localMatches,
+        provider: 'local-lexical-fallback',
+        latencyMs: 0,
+      });
+    } finally {
+      setVectorSearching(false);
+    }
+  };
+
   const handleFileSelected = async (file: File) => {
     setExtracting(true);
     setExtractNote(null);
+    setDraftRawFile(file);
     try {
       const result = await extractDocumentContent(file);
       setDraftFileName(result.fileName);
@@ -124,25 +178,88 @@ export function KnowledgeBaseView({
 
   const handleSubmitUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draftTitle.trim()) return;
-    const newDoc = buildKnowledgeDocFromInput({
-      title: draftTitle.trim(),
-      fileName: draftFileName.trim() || `${draftTitle.trim().toLowerCase().replace(/\s+/g, '-')}.txt`,
-      fileType: draftFileType,
-      category: draftCategory,
-      sizeBytes: draftSizeBytes || new Blob([draftText]).size,
-      rawText: draftText.trim(),
-      uploadedBy: adminEmail || 'admin@memoracx.io',
-    });
-    await onAddDoc(newDoc);
-    setSelectedId(newDoc.id);
-    setDraftTitle('');
-    setDraftFileName('');
-    setDraftFileType('TXT');
-    setDraftSizeBytes(0);
-    setDraftText('');
-    setExtractNote(null);
-    setUploadOpen(false);
+    if (!draftTitle.trim() || indexing) return;
+    setIndexing(true);
+    try {
+      let newDoc = buildKnowledgeDocFromInput({
+        title: draftTitle.trim(),
+        fileName:
+          draftFileName.trim() ||
+          `${draftTitle.trim().toLowerCase().replace(/\s+/g, '-')}.txt`,
+        fileType: draftFileType,
+        category: draftCategory,
+        sizeBytes: draftSizeBytes || new Blob([draftText]).size,
+        rawText: draftText.trim(),
+        uploadedBy: adminEmail || 'admin@memoracx.io',
+      });
+
+      // Run server-side overlapping chunking + vector embeddings
+      if (draftText.trim().length > 0) {
+        try {
+          const indexed = await indexKnowledgeDocument({
+            docId: newDoc.id,
+            title: newDoc.title,
+            category: newDoc.category,
+            text: draftText.trim(),
+          });
+          if (indexed.chunks.length > 0) {
+            newDoc = {
+              ...newDoc,
+              status: 'Indexed',
+              chunkCount: indexed.chunkCount,
+              tokenCount: indexed.tokenCount,
+              chunks: indexed.chunks,
+              embeddingProvider: indexed.embeddingProvider,
+            };
+          }
+        } catch {
+          // Proceed with local chunks if embedding server route is temporarily unreachable
+        }
+      }
+
+      await onAddDoc(newDoc, draftRawFile);
+      setSelectedId(newDoc.id);
+      setDraftTitle('');
+      setDraftFileName('');
+      setDraftFileType('TXT');
+      setDraftSizeBytes(0);
+      setDraftText('');
+      setDraftRawFile(null);
+      setExtractNote(null);
+      setUploadOpen(false);
+    } finally {
+      setIndexing(false);
+    }
+  };
+
+  const handleReindexClick = async (doc: KnowledgeDoc) => {
+    setReindexingId(doc.id);
+    try {
+      const combinedText = doc.chunks.map((c) => `${c.heading}\n\n${c.text}`).join('\n\n') || doc.previewText;
+      if (combinedText.trim()) {
+        try {
+          const indexed = await indexKnowledgeDocument({
+            docId: doc.id,
+            title: doc.title,
+            category: doc.category,
+            text: combinedText,
+          });
+          await onReindexDoc(doc.id, {
+            status: indexed.chunks.length > 0 ? 'Indexed' : 'Needs Review',
+            chunkCount: indexed.chunkCount,
+            tokenCount: indexed.tokenCount,
+            chunks: indexed.chunks,
+            embeddingProvider: indexed.embeddingProvider,
+          });
+          return;
+        } catch {
+          // Fall through to metadata-only re-index
+        }
+      }
+      await onReindexDoc(doc.id);
+    } finally {
+      setReindexingId(null);
+    }
   };
 
   return (
@@ -295,8 +412,8 @@ export function KnowledgeBaseView({
               >
                 Cancel
               </button>
-              <MagneticButton type="submit" variant="chrome" className="rounded-lg">
-                Save &amp; index
+              <MagneticButton type="submit" variant="chrome" disabled={indexing} className="rounded-lg">
+                {indexing ? 'Indexing vectors...' : 'Save & index'}
               </MagneticButton>
             </div>
           </motion.form>
@@ -416,48 +533,89 @@ export function KnowledgeBaseView({
 
         {/* Right Inspector Panel */}
         <div className="lg:col-span-7 space-y-5">
-          {/* Quick Live Retrieval Tester */}
+          {/* Quick Live Hybrid Vector Retrieval Tester */}
           <TiltGlassCard className="p-5" maxTilt={1}>
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <BookOpen className="h-4 w-4 text-[#cbd5e1]" />
-              Test knowledge retrieval
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <BookOpen className="h-4 w-4 text-[#cbd5e1]" />
+                Hybrid vector retrieval tester
+              </div>
+              {vectorResults && (
+                <span className="font-mono text-[11px] text-[#7c8ba2] tabular">
+                  {vectorResults.provider} · {vectorResults.latencyMs}ms
+                </span>
+              )}
             </div>
-            <div className="mt-3 relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#738299]" />
-              <input
-                value={retrievalQuery}
-                onChange={(e) => setRetrievalQuery(e.target.value)}
-                placeholder="Ask e.g. 'What are the net-30 PO renewal terms?' or 'When do we escalate to human?'"
-                className="chrome-focus w-full rounded-lg border border-white/10 bg-[#07090e]/85 py-2 pl-9 pr-3 text-sm text-white placeholder:text-[#66758c]"
-              />
-            </div>
+            <form onSubmit={handleRunVectorSearch} className="mt-3 flex gap-2">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#738299]" />
+                <input
+                  value={retrievalQuery}
+                  onChange={(e) => setRetrievalQuery(e.target.value)}
+                  placeholder="Ask e.g. 'What are the net-30 PO renewal terms?' or 'When do we escalate to human?'"
+                  className="chrome-focus w-full rounded-lg border border-white/10 bg-[#07090e]/85 py-2 pl-9 pr-3 text-sm text-white placeholder:text-[#66758c]"
+                />
+              </div>
+              <MagneticButton
+                type="submit"
+                variant="chrome"
+                disabled={vectorSearching || !retrievalQuery.trim()}
+                className="rounded-lg px-3.5 py-2 text-xs shrink-0"
+                strength={3}
+              >
+                {vectorSearching ? 'Searching...' : 'Search'}
+              </MagneticButton>
+            </form>
 
-            {retrievalQuery.trim() && (
+            {vectorResults && vectorResults.query && (
               <div className="mt-3 space-y-2">
-                {retrievalMatches.length === 0 ? (
+                {vectorResults.matches.length === 0 ? (
                   <p className="text-xs text-[#7c8ba2]">
-                    No indexed chunks matched those terms.
+                    No indexed vector chunks met the similarity threshold. Consider escalating or adding documentation.
                   </p>
                 ) : (
-                  retrievalMatches.map((m) => (
+                  vectorResults.matches.map((m) => (
                     <div
-                      key={m.chunk.id}
+                      key={m.chunkId}
                       className="rounded-xl border border-white/10 bg-white/[0.03] p-3"
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="font-medium text-[#f1f5f9] truncate">
-                          {m.doc.title} · {m.chunk.heading}
+                          {m.docTitle} · {m.heading}
                         </span>
                         <span className="font-mono text-[#dce3ee] tabular shrink-0">
-                          {m.score.toFixed(2)}
+                          sim {m.score.toFixed(2)}
                         </span>
                       </div>
                       <p className="mt-1 text-xs leading-relaxed text-[#9aa8bd]">
-                        {m.chunk.text}
+                        {m.text}
                       </p>
                     </div>
                   ))
                 )}
+              </div>
+            )}
+
+            {!vectorResults && retrievalQuery.trim() && retrievalMatches.length > 0 && (
+              <div className="mt-3 space-y-2">
+                {retrievalMatches.slice(0, 2).map((m) => (
+                  <div
+                    key={m.chunk.id}
+                    className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[#dce3ee] truncate">
+                        {m.doc.title} · {m.chunk.heading}
+                      </span>
+                      <span className="font-mono text-[#7c8ba2] tabular shrink-0">
+                        preview {m.score.toFixed(2)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[#8d9bb2] line-clamp-2">
+                      {m.chunk.text}
+                    </p>
+                  </div>
+                ))}
               </div>
             )}
           </TiltGlassCard>
@@ -476,17 +634,24 @@ export function KnowledgeBaseView({
                   <p className="mt-1 font-mono text-[11px] text-[#75849a] tabular">
                     {activeDoc.fileName} · {activeDoc.chunkCount} chunks ·{' '}
                     {activeDoc.tokenCount} tokens · {activeDoc.recallCount} recalls
+                    {activeDoc.embeddingProvider ? ` · ${activeDoc.embeddingProvider}` : ''}
                   </p>
+                  {activeDoc.storagePath && (
+                    <p className="mt-1 font-mono text-[10px] text-[#6d7d94] truncate">
+                      Storage: {activeDoc.storagePath}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => onReindexDoc(activeDoc.id)}
-                    className="chrome-focus inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-[#cbd5e1] hover:bg-white/[0.06] hover:text-white"
+                    disabled={reindexingId === activeDoc.id}
+                    onClick={() => void handleReindexClick(activeDoc)}
+                    className="chrome-focus inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-[#cbd5e1] hover:bg-white/[0.06] hover:text-white disabled:opacity-50"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Re-index
+                    <RefreshCw className={`h-3.5 w-3.5 ${reindexingId === activeDoc.id ? 'animate-spin' : ''}`} />
+                    {reindexingId === activeDoc.id ? 'Indexing...' : 'Re-index'}
                   </button>
                   <button
                     type="button"
@@ -517,6 +682,9 @@ export function KnowledgeBaseView({
                         </span>
                         <span className="font-mono text-[#75849a] tabular">
                           ~{chunk.tokenCount} tok
+                          {Array.isArray(chunk.embedding) && chunk.embedding.length > 0
+                            ? ` · ${chunk.embedding.length}d vec`
+                            : ''}
                         </span>
                       </div>
                       <p className="mt-2 text-sm leading-relaxed text-[#a8b5c8]">

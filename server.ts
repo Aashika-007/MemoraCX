@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,14 +22,56 @@ import {
   retainToHindsight,
   type MemoryRecordInput,
 } from './server/hindsightClient.js';
+import {
+  chunkDocumentServer,
+  classifyConversationCategory,
+  generateEmbedding,
+  getEmbeddingStatus,
+  searchKnowledgeVectors,
+  type KbChunkInput,
+} from './server/kbVectorEngine.js';
+import {
+  apiCorsMiddleware,
+  createRateLimiter,
+  sanitizeErrorMessage,
+  securityHeadersMiddleware,
+} from './server/securityMiddleware.js';
+import {
+  deleteTrustedDocChunks,
+  getTrustedKbStats,
+  searchTrustedKnowledge,
+  setTrustedDocChunks,
+} from './server/trustedKbStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 
+const CUSTOMER_LOCKED_SYSTEM_PROMPT =
+  'You are MemoraCX, an accurate customer support assistant. Prioritize verified company documentation and the signed-in customer’s own saved context. Never invent unsupported policies, pricing, or guarantees, and recommend contacting a human specialist when information is insufficient.';
+
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '256kb' }));
+app.set('trust proxy', 1);
+
+app.use(securityHeadersMiddleware);
+app.use('/api', apiCorsMiddleware);
+app.use(
+  '/api',
+  createRateLimiter({ label: 'api-general', windowMs: 60_000, maxRequests: 120 })
+);
+app.use(express.json({ limit: '1mb' }));
+
+const aiRateLimiter = createRateLimiter({
+  label: 'ai-respond',
+  windowMs: 60_000,
+  maxRequests: 30,
+});
+const kbAdminRateLimiter = createRateLimiter({
+  label: 'kb-admin',
+  windowMs: 60_000,
+  maxRequests: 20,
+});
 
 function clampNumber(raw: unknown, min: number, max: number, fallback: number): number {
   const n = Number(raw);
@@ -85,44 +127,79 @@ function sanitizeKnowledge(raw: unknown): KnowledgeContextInput[] {
     }));
 }
 
+function sanitizeChunks(rawChunks: unknown): KbChunkInput[] {
+  if (!Array.isArray(rawChunks)) return [];
+  return rawChunks
+    .slice(0, 300)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      id: sanitizeIdentifier(String(item.id || `chunk-${idx}`)),
+      docId: sanitizeIdentifier(String(item.docId || 'doc')),
+      docTitle: String(item.docTitle || 'Document').slice(0, 140),
+      category: String(item.category || 'Policies').slice(0, 60),
+      index: Math.max(1, Math.round(Number(item.index || idx + 1))),
+      heading: String(item.heading || 'Section').slice(0, 120),
+      text: String(item.text || '').slice(0, 2000),
+      tokenCount: Math.max(0, Math.round(Number(item.tokenCount || 0))),
+      embedding: Array.isArray(item.embedding)
+        ? item.embedding
+            .slice(0, 256)
+            .map((n) => Number(n))
+            .filter((n) => Number.isFinite(n))
+        : undefined,
+    }))
+    .filter((c) => c.text.trim().length > 0);
+}
+
 async function authenticate(req: Request, res: Response) {
   try {
     return await verifyFirebaseBearerToken(req.headers.authorization);
-  } catch (err) {
-    res.status(401).json({
-      error: err instanceof Error ? err.message : 'Unauthorized request.',
-    });
+  } catch {
+    res.status(401).json({ error: 'Authentication required.' });
     return null;
   }
 }
 
 /**
- * Returns non-sensitive integration availability flags for authenticated users.
+ * Integration status endpoint.
+ * Non-admin callers receive only a minimal readiness indicator; detailed
+ * server configuration flags are restricted to verified administrators.
  */
 app.get('/api/ai/status', async (req: Request, res: Response) => {
   const user = await authenticate(req, res);
   if (!user) return;
 
+  if (!user.isAdmin) {
+    res.json({ isAdmin: false, ready: true });
+    return;
+  }
+
   const groq = getGroqStatus();
   const hindsight = getHindsightStatus();
+  const embedding = getEmbeddingStatus();
+  const trustedKb = getTrustedKbStats();
   res.json({
     groqConfigured: groq.configured,
     allowedModels: groq.allowedModels,
     hindsightConfigured: hindsight.configured,
     hindsightHasApiKey: hindsight.hasApiKey,
     hindsightHasBaseUrl: hindsight.hasBaseUrl,
-    isAdmin: user.isAdmin,
+    embeddingConfigured: embedding.configured,
+    embeddingProvider: embedding.provider,
+    trustedKbDocs: trustedKb.docCount,
+    trustedKbChunks: trustedKb.chunkCount,
+    isAdmin: true,
   });
 });
 
 /**
- * Full memory-aware AI customer support pipeline:
+ * Memory-aware AI customer support pipeline:
  * 1) Verifies Firebase ID token & enforces strict per-customer bank isolation.
- * 2) Recalls relevant historical memories via Hindsight (or isolated Firestore bank).
- * 3) Sends grounded context + recent conversation turns to Groq (or local preview).
- * 4) Runs selective long-term memory extraction and optionally retains to Hindsight.
+ * 2) Locks model/prompt/token settings for non-admin customers.
+ * 3) Retrieves company KB exclusively from trusted server-side storage for customers.
+ * 4) Redacts internal prompts, diagnostics, and raw warnings from customer responses.
  */
-app.post('/api/ai/respond', async (req: Request, res: Response) => {
+app.post('/api/ai/respond', aiRateLimiter, async (req: Request, res: Response) => {
   const startedAt = Date.now();
   const user = await authenticate(req, res);
   if (!user) return;
@@ -142,7 +219,7 @@ app.post('/api/ai/respond', async (req: Request, res: Response) => {
 
   if (!user.isAdmin && requestedCustomerId !== user.uid) {
     res.status(403).json({
-      error: 'Access denied: cannot retrieve or generate using another customer memory bank.',
+      error: 'Access denied: cannot access another customer memory bank.',
     });
     return;
   }
@@ -154,24 +231,39 @@ app.post('/api/ai/respond', async (req: Request, res: Response) => {
       ? body.customerName.trim().slice(0, 100)
       : 'Customer';
 
-  const cfg = (body.config || {}) as Record<string, unknown>;
-  const model = sanitizeGroqModel(cfg.groqModel);
-  const temperature = clampNumber(cfg.temperature, 0, 2, 0.35);
-  const maxTokens = Math.round(clampNumber(cfg.maxTokens, 128, 8192, 1024));
-  const recallTopK = Math.round(clampNumber(cfg.recallTopK, 1, 20, 5));
-  const recallThreshold = clampNumber(cfg.recallThreshold, 0, 1, 0.45);
-  const memoryEnabled = cfg.memoryEnabled !== false;
+  // Server-locked settings for customers; customizable only by verified admins
+  const cfg = user.isAdmin ? ((body.config || {}) as Record<string, unknown>) : {};
+  const model = user.isAdmin ? sanitizeGroqModel(cfg.groqModel) : 'llama-3.3-70b-versatile';
+  const temperature = user.isAdmin ? clampNumber(cfg.temperature, 0, 2, 0.35) : 0.35;
+  const maxTokens = user.isAdmin ? Math.round(clampNumber(cfg.maxTokens, 128, 8192, 1024)) : 1024;
+  const recallTopK = user.isAdmin ? Math.round(clampNumber(cfg.recallTopK, 1, 20, 5)) : 5;
+  const recallThreshold = user.isAdmin ? clampNumber(cfg.recallThreshold, 0, 1, 0.45) : 0.45;
+  const memoryEnabled = user.isAdmin ? cfg.memoryEnabled !== false : true;
   const systemPrompt =
-    typeof cfg.systemPrompt === 'string' && cfg.systemPrompt.trim()
+    user.isAdmin && typeof cfg.systemPrompt === 'string' && cfg.systemPrompt.trim()
       ? cfg.systemPrompt.trim().slice(0, 3000)
-      : 'You are MemoraCX, an accurate customer support assistant. Ground answers in recalled customer memories when available and stay concise.';
+      : CUSTOMER_LOCKED_SYSTEM_PROMPT;
 
   const history = sanitizeHistory(body.history);
   const isolatedMemories = sanitizeMemories(body.memories, effectiveCustomerId);
-  const knowledgeContext = sanitizeKnowledge(body.knowledgeContext);
   const autoRetain = body.autoRetain !== false;
 
-  // Step 1: Retrieve relevant memories strictly inside this customer's bank
+  // Step 1: Retrieve verified company KB strictly from trusted backend store for non-admins
+  let knowledgeContext: KnowledgeContextInput[] = [];
+  const trustedSearch = await searchTrustedKnowledge(rawMessage, 4, 0.2);
+  if (trustedSearch.matches.length > 0) {
+    knowledgeContext = trustedSearch.matches.map((m) => ({
+      title: m.docTitle,
+      category: m.category,
+      text: m.text,
+      score: m.score,
+    }));
+  } else if (user.isAdmin) {
+    // Verified admin Playground/Console fallback when trusted store hasn't synced yet
+    knowledgeContext = sanitizeKnowledge(body.knowledgeContext);
+  }
+
+  // Step 2: Retrieve relevant memories strictly inside this customer's bank
   const recall = await recallFromHindsight(
     effectiveCustomerId,
     bankId,
@@ -182,7 +274,7 @@ app.post('/api/ai/respond', async (req: Request, res: Response) => {
     memoryEnabled
   );
 
-  // Step 2: Generate grounded reply via Groq (or transparent local grounded fallback)
+  // Step 3: Generate grounded reply via Groq (or transparent local grounded fallback)
   const generation = await generateSupportReply({
     model,
     temperature,
@@ -197,7 +289,7 @@ app.post('/api/ai/respond', async (req: Request, res: Response) => {
     memoryEnabled,
   });
 
-  // Step 3: Selective extraction of meaningful long-term facts (skip transient chatter)
+  // Step 4: Selective extraction of meaningful long-term facts (skip transient chatter)
   const extraction = memoryEnabled
     ? await extractDurableMemories({
         userMessage: rawMessage,
@@ -234,9 +326,43 @@ app.post('/api/ai/respond', async (req: Request, res: Response) => {
     }
   }
 
+  const autoCategory = classifyConversationCategory(rawMessage);
+  const maxKbScore = knowledgeContext.reduce((m, k) => Math.max(m, k.score), 0);
+  const insufficientKnowledge =
+    recall.used.length === 0 && (knowledgeContext.length === 0 || maxKbScore < 0.35);
+
+  // Strictly redact internal prompts, below-threshold memories, diagnostics, and raw warnings for customers
+  if (!user.isAdmin) {
+    res.json({
+      reply: generation.reply,
+      usedMemories: recall.used.map((u) => ({
+        memory: {
+          id: u.memory.id,
+          category: u.memory.category,
+          title: u.memory.title,
+        },
+        score: u.score,
+      })),
+      extraction: {
+        shouldRetain: extraction.shouldRetain,
+        memories: extraction.memories.map((m) => ({
+          category: m.category,
+          title: m.title,
+          text: m.text,
+          confidence: m.confidence,
+        })),
+      },
+      autoCategory,
+      insufficientKnowledge,
+      warnings: [],
+    });
+    return;
+  }
+
   const warnings = [recall.warning, generation.warning, retainWarning].filter(
     (w): w is string => Boolean(w)
   );
+  const embedding = getEmbeddingStatus();
 
   res.json({
     reply: generation.reply,
@@ -251,15 +377,18 @@ app.post('/api/ai/respond', async (req: Request, res: Response) => {
     latencyMs: Date.now() - startedAt,
     extraction,
     hindsightRetainStatus,
+    autoCategory,
+    insufficientKnowledge,
+    embeddingProvider: embedding.provider,
     warnings,
   });
 });
 
 /**
- * Explicit retain endpoint to mirror an admin- or customer-approved memory
- * into the customer's isolated Hindsight bank when credentials are configured.
+ * Explicit retain endpoint scoped strictly to the authenticated customer's bank
+ * (or admin-selected customer bank).
  */
-app.post('/api/ai/retain', async (req: Request, res: Response) => {
+app.post('/api/ai/retain', aiRateLimiter, async (req: Request, res: Response) => {
   const user = await authenticate(req, res);
   if (!user) return;
 
@@ -299,9 +428,180 @@ app.post('/api/ai/retain', async (req: Request, res: Response) => {
   }
 
   const result = await retainToHindsight(bankId, [{ category, title, text, source }]);
+  if (!user.isAdmin) {
+    res.json({ retained: result.retained });
+    return;
+  }
   res.json({
     bankId,
     ...result,
+  });
+});
+
+/**
+ * Admin-only knowledge base indexing endpoint:
+ * splits extracted document text into overlapping semantic chunks, computes
+ * dense vector embeddings, and registers them in the trusted server-side store.
+ */
+app.post('/api/kb/index', kbAdminRateLimiter, async (req: Request, res: Response) => {
+  const startedAt = Date.now();
+  const user = await authenticate(req, res);
+  if (!user) return;
+  if (!user.isAdmin) {
+    res.status(403).json({ error: 'Administrator privileges required to index documents.' });
+    return;
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const docId = sanitizeIdentifier(String(body.docId || `kb-${Date.now().toString(36)}`));
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+  const category = typeof body.category === 'string' ? body.category.trim().slice(0, 60) : 'Policies';
+  const rawText = typeof body.text === 'string' ? body.text.trim().slice(0, 120000) : '';
+
+  if (!title) {
+    res.status(400).json({ error: 'Document title is required.' });
+    return;
+  }
+
+  const baseChunks = chunkDocumentServer(docId, title, category, rawText);
+  let embeddingProvider = getEmbeddingStatus().provider;
+
+  const chunksWithVectors = await Promise.all(
+    baseChunks.map(async (chunk) => {
+      const emb = await generateEmbedding(`${chunk.heading}\n${chunk.text}`);
+      embeddingProvider = emb.provider;
+      return {
+        id: chunk.id,
+        index: chunk.index,
+        heading: chunk.heading,
+        text: chunk.text,
+        tokenCount: chunk.tokenCount,
+        embedding: emb.vector,
+      };
+    })
+  );
+
+  // Register verified document chunks inside the trusted backend KB registry
+  setTrustedDocChunks(
+    docId,
+    chunksWithVectors.map((c) => ({
+      ...c,
+      docId,
+      docTitle: title,
+      category,
+    }))
+  );
+
+  const totalTokens = chunksWithVectors.reduce((sum, c) => sum + c.tokenCount, 0);
+  res.json({
+    docId,
+    chunkCount: chunksWithVectors.length,
+    tokenCount: totalTokens,
+    embeddingProvider,
+    chunks: chunksWithVectors,
+    latencyMs: Date.now() - startedAt,
+  });
+});
+
+/**
+ * Admin-only sync endpoint to hydrate the trusted server-side KB registry
+ * from persisted Firestore knowledge base documents after server restart.
+ */
+app.post('/api/kb/sync', kbAdminRateLimiter, async (req: Request, res: Response) => {
+  const user = await authenticate(req, res);
+  if (!user) return;
+  if (!user.isAdmin) {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const docs = Array.isArray(body.docs) ? body.docs.slice(0, 100) : [];
+  let syncedDocs = 0;
+
+  for (const item of docs) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const docId = sanitizeIdentifier(String(rec.id || ''));
+    const title = String(rec.title || 'Document').slice(0, 140);
+    const category = String(rec.category || 'Policies').slice(0, 60);
+    const chunks = sanitizeChunks(
+      Array.isArray(rec.chunks)
+        ? rec.chunks.map((c) =>
+            c && typeof c === 'object'
+              ? { ...(c as Record<string, unknown>), docId, docTitle: title, category }
+              : c
+          )
+        : []
+    );
+    if (docId && chunks.length > 0) {
+      setTrustedDocChunks(docId, chunks);
+      syncedDocs += 1;
+    }
+  }
+
+  res.json({ syncedDocs, ...getTrustedKbStats() });
+});
+
+app.delete('/api/kb/:docId', kbAdminRateLimiter, async (req: Request, res: Response) => {
+  const user = await authenticate(req, res);
+  if (!user) return;
+  if (!user.isAdmin) {
+    res.status(403).json({ error: 'Administrator privileges required.' });
+    return;
+  }
+  const docId = sanitizeIdentifier(String(req.params.docId || ''));
+  const removed = deleteTrustedDocChunks(docId);
+  res.json({ removed, docId });
+});
+
+/**
+ * Hybrid vector cosine + lexical search.
+ * Non-admin callers query only the trusted backend store; admins may search
+ * against unsynced preview chunks during management workflows.
+ */
+app.post('/api/kb/search', aiRateLimiter, async (req: Request, res: Response) => {
+  const startedAt = Date.now();
+  const user = await authenticate(req, res);
+  if (!user) return;
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const query = typeof body.query === 'string' ? body.query.trim().slice(0, 600) : '';
+  const topK = Math.round(clampNumber(body.topK, 1, 10, 4));
+  if (!query) {
+    res.json({ matches: [], embeddingProvider: getEmbeddingStatus().provider, latencyMs: 0 });
+    return;
+  }
+
+  const trustedRes = await searchTrustedKnowledge(query, topK, 0.18);
+  if (!user.isAdmin || trustedRes.matches.length > 0 || !Array.isArray(body.chunks)) {
+    res.json({
+      matches: trustedRes.matches,
+      ...(user.isAdmin
+        ? { embeddingProvider: trustedRes.embeddingProvider, latencyMs: Date.now() - startedAt }
+        : {}),
+    });
+    return;
+  }
+
+  const sanitizedAdminChunks = sanitizeChunks(body.chunks);
+  const searchRes = await searchKnowledgeVectors(query, sanitizedAdminChunks, topK, 0.18);
+  res.json({
+    ...searchRes,
+    latencyMs: Date.now() - startedAt,
+  });
+});
+
+// Safe API error handler — prevents stack traces or raw upstream payloads leaking
+app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const isSyntaxErr =
+    err instanceof SyntaxError && 'status' in err && Number((err as { status?: number }).status) === 400;
+  if (isSyntaxErr) {
+    res.status(400).json({ error: 'Invalid JSON request body.' });
+    return;
+  }
+  res.status(500).json({
+    error: sanitizeErrorMessage(err, 'An unexpected server error occurred.'),
   });
 });
 
@@ -330,7 +630,7 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start MemoraCX server:', err);
+startServer().catch(() => {
+  console.error('Failed to start MemoraCX server.');
   process.exit(1);
 });

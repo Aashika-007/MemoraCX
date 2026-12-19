@@ -1,0 +1,74 @@
+name: Security & Dependency Checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependency-and-rules-audit:
+    name: Dependency Audit, Rules Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies (frozen)
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+      - name: Dependency vulnerability audit
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun audit
+          else
+            npm audit --audit-level=high
+          fi
+
+      - name: Verify no private secrets in frontend source
+        run: |
+          if grep -rnIE 'gsk_|sk-[A-Za-z0-9]{20,}|BEGIN (RSA |EC )?PRIVATE KEY|VITE_(GROQ|HINDSIGHT|OPENAI|EMBEDDING)' src/ index.html; then
+            echo "ERROR: Potential secret or private env var detected in frontend source."
+            exit 1
+          fi
+
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Production build check
+        run: npm run build

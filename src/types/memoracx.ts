@@ -22,6 +22,8 @@ export type MemoryCategory =
 export type ConversationCategory =
   | 'Billing'
   | 'Technical'
+  | 'Product'
+  | 'Account'
   | 'Orders'
   | 'Compliance'
   | 'General';
@@ -43,6 +45,7 @@ export interface KnowledgeChunk {
   heading: string;
   text: string;
   tokenCount: number;
+  embedding?: number[];
 }
 
 export interface KnowledgeDoc {
@@ -58,9 +61,36 @@ export interface KnowledgeDoc {
   previewText: string;
   chunks: KnowledgeChunk[];
   storagePath?: string;
+  embeddingProvider?: string;
   uploadedBy: string;
   updatedAt: string;
   recallCount: number;
+}
+
+export type ActivityEventType =
+  | 'ai_response'
+  | 'memory_op'
+  | 'kb_retrieval'
+  | 'kb_upload'
+  | 'handoff'
+  | 'api_error'
+  | 'csat_rating';
+
+export interface ActivityLogRecord {
+  id: string;
+  eventType: ActivityEventType;
+  summary: string;
+  category?: ConversationCategory;
+  conversationId?: string;
+  customerId?: string;
+  docId?: string;
+  latencyMs: number;
+  tokensUsed: number;
+  provider: string;
+  status: 'ok' | 'warning' | 'error';
+  actorEmail: string;
+  timestamp: string;
+  createdAtMs?: number;
 }
 
 export interface Customer {

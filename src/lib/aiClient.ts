@@ -1,6 +1,14 @@
 import { auth } from './firebase';
 import type { KnowledgeMatch } from './knowledgeEngine';
-import type { ChatMessage, Memory, MemoryCategory, SystemConfig } from '../types/memoracx';
+import type {
+  ChatMessage,
+  ConversationCategory,
+  KnowledgeChunk,
+  KnowledgeDoc,
+  Memory,
+  MemoryCategory,
+  SystemConfig,
+} from '../types/memoracx';
 
 export interface AiIntegrationStatus {
   groqConfigured: boolean;
@@ -8,6 +16,8 @@ export interface AiIntegrationStatus {
   hindsightConfigured: boolean;
   hindsightHasApiKey: boolean;
   hindsightHasBaseUrl: boolean;
+  embeddingConfigured?: boolean;
+  embeddingProvider?: string;
   isAdmin: boolean;
 }
 
@@ -44,6 +54,9 @@ export interface AiRespondResult {
     extractor: 'groq-live' | 'heuristic-selective';
   };
   hindsightRetainStatus: 'retained' | 'skipped' | 'not-configured' | 'failed';
+  autoCategory?: ConversationCategory;
+  insufficientKnowledge?: boolean;
+  embeddingProvider?: string;
   warnings: string[];
 }
 
@@ -141,4 +154,120 @@ export async function syncMemoryToHindsight(input: {
     throw new Error(errBody.error || `Hindsight sync failed (HTTP ${res.status})`);
   }
   return res.json();
+}
+
+export interface KbIndexResult {
+  docId: string;
+  chunkCount: number;
+  tokenCount: number;
+  embeddingProvider: string;
+  chunks: KnowledgeChunk[];
+  latencyMs: number;
+}
+
+export interface KbVectorSearchMatch {
+  docId: string;
+  docTitle: string;
+  category: string;
+  chunkId: string;
+  heading: string;
+  text: string;
+  score: number;
+  embeddingProvider: string;
+}
+
+export interface KbVectorSearchResult {
+  matches: KbVectorSearchMatch[];
+  embeddingProvider: string;
+  latencyMs: number;
+}
+
+export async function indexKnowledgeDocument(input: {
+  docId: string;
+  title: string;
+  category: string;
+  text: string;
+}): Promise<KbIndexResult> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/kb/index', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `Document indexing failed (HTTP ${res.status})`);
+  }
+  return (await res.json()) as KbIndexResult;
+}
+
+export async function searchKnowledgeVectorIndex(
+  query: string,
+  docs: KnowledgeDoc[],
+  topK = 4
+): Promise<KbVectorSearchResult> {
+  const headers = await getBearerHeaders();
+  const flattenedChunks = docs
+    .flatMap((doc) =>
+      doc.chunks.map((chunk) => ({
+        id: chunk.id,
+        docId: doc.id,
+        docTitle: doc.title,
+        category: doc.category,
+        index: chunk.index,
+        heading: chunk.heading,
+        text: chunk.text,
+        tokenCount: chunk.tokenCount,
+        embedding: chunk.embedding,
+      }))
+    )
+    .slice(0, 300);
+
+  const res = await fetch('/api/kb/search', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ query, topK, chunks: flattenedChunks }),
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `Vector search failed (HTTP ${res.status})`);
+  }
+  return (await res.json()) as KbVectorSearchResult;
+}
+
+export async function syncTrustedKnowledgeBase(docs: KnowledgeDoc[]): Promise<void> {
+  const headers = await getBearerHeaders();
+  const payloadDocs = docs.slice(0, 100).map((d) => ({
+    id: d.id,
+    title: d.title,
+    category: d.category,
+    chunks: d.chunks.slice(0, 40).map((c) => ({
+      id: c.id,
+      index: c.index,
+      heading: c.heading,
+      text: c.text,
+      tokenCount: c.tokenCount,
+      embedding: c.embedding,
+    })),
+  }));
+
+  const res = await fetch('/api/kb/sync', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ docs: payloadDocs }),
+  });
+  if (!res.ok) {
+    throw new Error(`Trusted KB sync failed (HTTP ${res.status})`);
+  }
+}
+
+export async function removeTrustedKnowledgeDoc(docId: string): Promise<void> {
+  const headers = await getBearerHeaders();
+  const res = await fetch(`/api/kb/${encodeURIComponent(docId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error(`Trusted KB removal failed (HTTP ${res.status})`);
+  }
 }

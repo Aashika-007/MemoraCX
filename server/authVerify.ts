@@ -37,12 +37,16 @@ function getProjectId(): string {
   return cachedProjectId;
 }
 
-async function getGoogleCerts(): Promise<Record<string, string>> {
+async function getGoogleCerts(forceRefresh = false): Promise<Record<string, string>> {
   const now = Date.now();
-  if (now < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
+  if (!forceRefresh && now < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
     return cachedCerts;
   }
-  const res = await fetch(CERTS_URL);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  const res = await fetch(CERTS_URL, { signal: controller.signal }).finally(() =>
+    clearTimeout(timer)
+  );
   if (!res.ok) {
     throw new Error('Unable to fetch Firebase public signing certificates.');
   }
@@ -81,22 +85,44 @@ export async function verifyFirebaseBearerToken(
     throw new Error('Missing Authorization Bearer token.');
   }
   const token = authHeader.slice(7).trim();
+  if (token.length === 0 || token.length > 4096) {
+    throw new Error('Invalid Firebase ID token length.');
+  }
   const parts = token.split('.');
   if (parts.length !== 3) {
     throw new Error('Malformed Firebase ID token.');
   }
 
   const [headerB64, payloadB64, sigB64] = parts;
-  const header = JSON.parse(base64UrlDecode(headerB64).toString('utf8')) as {
-    alg?: string;
-    kid?: string;
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    iss?: string;
+    aud?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email?: string;
+    email_verified?: boolean;
   };
-  if (header.alg !== 'RS256' || !header.kid) {
+  try {
+    header = JSON.parse(base64UrlDecode(headerB64).toString('utf8'));
+    payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
+  } catch {
+    throw new Error('Malformed Firebase ID token encoding.');
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
     throw new Error('Unsupported token signature algorithm.');
   }
 
-  const certs = await getGoogleCerts();
-  const certPem = certs[header.kid];
+  let certs = await getGoogleCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    // Handle Google key rotation gracefully once
+    certs = await getGoogleCerts(true);
+    certPem = certs[header.kid];
+  }
   if (!certPem) {
     throw new Error('Unknown Firebase signing key.');
   }
@@ -108,16 +134,6 @@ export async function verifyFirebaseBearerToken(
   if (!valid) {
     throw new Error('Invalid Firebase ID token signature.');
   }
-
-  const payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8')) as {
-    iss?: string;
-    aud?: string;
-    sub?: string;
-    exp?: number;
-    iat?: number;
-    email?: string;
-    email_verified?: boolean;
-  };
 
   const projectId = getProjectId();
   const nowSec = Math.floor(Date.now() / 1000);

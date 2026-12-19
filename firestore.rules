@@ -96,7 +96,7 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
         && data.channel in ['Web Chat', 'Email', 'API']
         && data.status in ['Open', 'Follow-up', 'Resolved']
-        && (!('category' in data) || data.category in ['Billing', 'Technical', 'Orders', 'Compliance', 'General'])
+        && (!('category' in data) || data.category in ['Billing', 'Technical', 'Product', 'Account', 'Orders', 'Compliance', 'General'])
         && (!('csatRating' in data) || (data.csatRating is int && data.csatRating >= 1 && data.csatRating <= 5))
         && (!('handoffRequested' in data) || data.handoffRequested is bool)
         && (!('handoffAgent' in data) || (data.handoffAgent is string && data.handoffAgent.size() <= 100))
@@ -198,6 +198,39 @@ service cloud.firestore {
         && data.recallCount is int && data.recallCount >= 0 && data.recallCount <= 1000000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidKnowledgeChunk(data) {
+      return data.keys().hasAll(['index', 'heading', 'text', 'tokenCount', 'createdAt'])
+        && data.keys().hasOnly(['index', 'heading', 'text', 'tokenCount', 'embeddingJson', 'createdAt'])
+        && data.index is int && data.index >= 1 && data.index <= 10000
+        && data.heading is string && data.heading.size() >= 1 && data.heading.size() <= 120
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000
+        && data.tokenCount is int && data.tokenCount >= 0 && data.tokenCount <= 100000
+        && (!('embeddingJson' in data) || (data.embeddingJson is string && data.embeddingJson.size() <= 4000))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'eventType', 'summary', 'latencyMs', 'tokensUsed', 'provider', 'status', 'actorEmail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'eventType', 'summary', 'category', 'conversationId', 'customerId', 'docId',
+          'latencyMs', 'tokensUsed', 'provider', 'status', 'actorEmail', 'createdAt'
+        ])
+        && data.eventType in ['ai_response', 'memory_op', 'kb_retrieval', 'kb_upload', 'handoff', 'api_error', 'csat_rating']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 240
+        && (!('category' in data) || data.category in ['Billing', 'Technical', 'Product', 'Account', 'Orders', 'Compliance', 'General'])
+        && (!('conversationId' in data) || (data.conversationId is string && data.conversationId.size() <= 128))
+        && (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 128))
+        && (!('docId' in data) || (data.docId is string && data.docId.size() <= 128))
+        && data.latencyMs is int && data.latencyMs >= 0 && data.latencyMs <= 600000
+        && data.tokensUsed is int && data.tokensUsed >= 0 && data.tokensUsed <= 1000000
+        && data.provider is string && data.provider.size() <= 60
+        && data.status in ['ok', 'warning', 'error']
+        && isValidEmail(data.actorEmail)
+        && data.createdAt is timestamp;
     }
 
     // Trusted Admins Collection
@@ -379,6 +412,34 @@ service cloud.firestore {
           'previewText', 'storagePath', 'recallCount', 'updatedAt'
         ]);
       allow delete: if isValidId(docId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(docId) && isValidId(chunkId) && isAdmin();
+        allow list: if isValidId(docId) && isAdmin();
+        allow create: if isValidId(docId) && isValidId(chunkId)
+          && isAdmin()
+          && exists(/databases/$(database)/documents/knowledgeDocs/$(docId))
+          && isValidKnowledgeChunk(incoming())
+          && incoming().createdAt == request.time;
+        allow update: if isValidId(docId) && isValidId(chunkId)
+          && isAdmin()
+          && isValidKnowledgeChunk(incoming())
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['heading', 'text', 'tokenCount', 'embeddingJson']);
+        allow delete: if isValidId(docId) && isValidId(chunkId) && isAdmin();
+      }
+    }
+
+    // Admin-Only Traceable Activity & Telemetry Logs
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && isValidActivityLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
     }
   }
 }

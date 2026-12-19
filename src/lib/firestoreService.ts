@@ -15,19 +15,24 @@ import {
   where,
   type Timestamp,
 } from 'firebase/firestore';
+import { ref as storageRef, uploadBytes } from 'firebase/storage';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
   handleFirestoreError,
   OperationType,
+  storage,
 } from './firebase';
 import type {
+  ActivityEventType,
+  ActivityLogRecord,
   ChatMessage,
   Conversation,
   ConversationCategory,
   Customer,
   CustomerStatus,
   KnowledgeCategory,
+  KnowledgeChunk,
   KnowledgeDoc,
   KnowledgeDocType,
   KnowledgeStatus,
@@ -674,26 +679,94 @@ export async function updateConversationMeta(
   }
 }
 
+export async function listKnowledgeChunks(docId: string): Promise<KnowledgeChunk[]> {
+  const safeDocId = sanitizeId(docId);
+  const path = `knowledgeDocs/${safeDocId}/chunks`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'knowledgeDocs', safeDocId, 'chunks'), orderBy('index', 'asc'), limit(60))
+    );
+    return snap.docs.map((d) => {
+      const data = d.data();
+      let embedding: number[] | undefined;
+      if (typeof data.embeddingJson === 'string' && data.embeddingJson.trim()) {
+        try {
+          const parsed = JSON.parse(data.embeddingJson);
+          if (Array.isArray(parsed)) {
+            embedding = parsed.map((n) => Number(n)).filter((n) => Number.isFinite(n));
+          }
+        } catch {
+          embedding = undefined;
+        }
+      }
+      return {
+        id: d.id,
+        index: Number(data.index || 1),
+        heading: String(data.heading || 'Section'),
+        text: String(data.text || ''),
+        tokenCount: Number(data.tokenCount || 0),
+        embedding,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveKnowledgeChunks(
+  docId: string,
+  chunks: KnowledgeChunk[]
+): Promise<void> {
+  const safeDocId = sanitizeId(docId);
+  for (const chunk of chunks.slice(0, 40)) {
+    const safeChunkId = sanitizeId(chunk.id || `${safeDocId}-c${chunk.index}`);
+    const path = `knowledgeDocs/${safeDocId}/chunks/${safeChunkId}`;
+    const embeddingJson = Array.isArray(chunk.embedding) && chunk.embedding.length > 0
+      ? JSON.stringify(chunk.embedding).slice(0, 3950)
+      : undefined;
+    try {
+      await setDoc(doc(db, 'knowledgeDocs', safeDocId, 'chunks', safeChunkId), {
+        index: Math.max(1, Math.round(chunk.index)),
+        heading: (chunk.heading || 'Section').slice(0, 120),
+        text: (chunk.text || ' ').slice(0, 2000),
+        tokenCount: Math.max(0, Math.round(chunk.tokenCount)),
+        ...(embeddingJson ? { embeddingJson } : {}),
+        createdAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+}
+
+export async function uploadKnowledgeFileToStorage(
+  docId: string,
+  file: File
+): Promise<{ storagePath: string }> {
+  const safeDocId = sanitizeId(docId);
+  const safeName = file.name
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 120) || 'document.txt';
+  const storagePath = `knowledge/${safeDocId}/${safeName}`;
+  const targetRef = storageRef(storage, storagePath);
+  await uploadBytes(targetRef, file, {
+    contentType: file.type || 'application/octet-stream',
+  });
+  return { storagePath };
+}
+
 export async function listKnowledgeDocs(): Promise<KnowledgeDoc[]> {
   const path = 'knowledgeDocs';
   try {
     const snap = await getDocs(query(collection(db, path), limit(100)));
-    return snap.docs.map((d) => {
-      const data = d.data();
-      const preview = String(data.previewText || '');
-      const title = String(data.title || 'Untitled Document');
-      return {
-        id: d.id,
-        title,
-        fileName: String(data.fileName || 'document.txt'),
-        fileType: (data.fileType as KnowledgeDocType) || 'TXT',
-        category: (data.category as KnowledgeCategory) || 'Policies',
-        sizeBytes: Number(data.sizeBytes || 0),
-        status: (data.status as KnowledgeStatus) || 'Indexed',
-        chunkCount: Number(data.chunkCount || 1),
-        tokenCount: Number(data.tokenCount || 0),
-        previewText: preview,
-        chunks: preview
+    const docs = await Promise.all(
+      snap.docs.map(async (d) => {
+        const data = d.data();
+        const preview = String(data.previewText || '');
+        const title = String(data.title || 'Untitled Document');
+        const subChunks = await listKnowledgeChunks(d.id);
+        const fallbackChunks: KnowledgeChunk[] = preview
           ? [
               {
                 id: `${d.id}-c1`,
@@ -703,13 +776,29 @@ export async function listKnowledgeDocs(): Promise<KnowledgeDoc[]> {
                 tokenCount: Math.max(12, Math.round(preview.length / 4)),
               },
             ]
-          : [],
-        storagePath: data.storagePath ? String(data.storagePath) : undefined,
-        uploadedBy: String(data.uploadedBy || 'admin'),
-        updatedAt: formatTs(data.updatedAt),
-        recallCount: Number(data.recallCount || 0),
-      };
-    });
+          : [];
+        const hasVectors = subChunks.some((c) => Array.isArray(c.embedding) && c.embedding.length > 0);
+        return {
+          id: d.id,
+          title,
+          fileName: String(data.fileName || 'document.txt'),
+          fileType: (data.fileType as KnowledgeDocType) || 'TXT',
+          category: (data.category as KnowledgeCategory) || 'Policies',
+          sizeBytes: Number(data.sizeBytes || 0),
+          status: (data.status as KnowledgeStatus) || 'Indexed',
+          chunkCount: Math.max(Number(data.chunkCount || 0), subChunks.length || fallbackChunks.length),
+          tokenCount: Number(data.tokenCount || 0),
+          previewText: preview,
+          chunks: subChunks.length > 0 ? subChunks : fallbackChunks,
+          storagePath: data.storagePath ? String(data.storagePath) : undefined,
+          embeddingProvider: hasVectors ? 'vector-indexed' : undefined,
+          uploadedBy: String(data.uploadedBy || 'admin'),
+          updatedAt: formatTs(data.updatedAt),
+          recallCount: Number(data.recallCount || 0),
+        };
+      })
+    );
+    return docs;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -773,5 +862,94 @@ export async function deleteKnowledgeDocRecord(docId: string): Promise<void> {
     await deleteDoc(doc(db, 'knowledgeDocs', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createActivityLogDoc(input: {
+  eventType: ActivityEventType;
+  summary: string;
+  category?: ConversationCategory;
+  conversationId?: string;
+  customerId?: string;
+  docId?: string;
+  latencyMs: number;
+  tokensUsed: number;
+  provider: string;
+  status: 'ok' | 'warning' | 'error';
+  actorEmail: string;
+}): Promise<ActivityLogRecord> {
+  const id = `log-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+  const path = `activityLogs/${id}`;
+  const safeEmail = input.actorEmail && input.actorEmail.includes('@')
+    ? input.actorEmail.slice(0, 200)
+    : 'admin@memoracx.io';
+  const payload: Record<string, unknown> = {
+    eventType: input.eventType,
+    summary: input.summary.trim().slice(0, 240) || 'Platform event',
+    latencyMs: Math.min(600000, Math.max(0, Math.round(input.latencyMs || 0))),
+    tokensUsed: Math.min(1000000, Math.max(0, Math.round(input.tokensUsed || 0))),
+    provider: (input.provider || 'memoracx').slice(0, 60),
+    status: input.status,
+    actorEmail: safeEmail,
+    createdAt: serverTimestamp(),
+  };
+  if (input.category) payload.category = input.category;
+  if (input.conversationId) payload.conversationId = sanitizeId(input.conversationId);
+  if (input.customerId) payload.customerId = sanitizeId(input.customerId);
+  if (input.docId) payload.docId = sanitizeId(input.docId);
+
+  try {
+    await setDoc(doc(db, 'activityLogs', id), payload);
+    return {
+      id,
+      eventType: input.eventType,
+      summary: String(payload.summary),
+      category: input.category,
+      conversationId: input.conversationId,
+      customerId: input.customerId,
+      docId: input.docId,
+      latencyMs: Number(payload.latencyMs),
+      tokensUsed: Number(payload.tokensUsed),
+      provider: String(payload.provider),
+      status: input.status,
+      actorEmail: safeEmail,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      createdAtMs: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function listActivityLogs(limitCount = 120): Promise<ActivityLogRecord[]> {
+  const path = 'activityLogs';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), orderBy('createdAt', 'desc'), limit(limitCount))
+    );
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        eventType: (data.eventType as ActivityEventType) || 'ai_response',
+        summary: String(data.summary || ''),
+        category: data.category as ConversationCategory | undefined,
+        conversationId: data.conversationId ? String(data.conversationId) : undefined,
+        customerId: data.customerId ? String(data.customerId) : undefined,
+        docId: data.docId ? String(data.docId) : undefined,
+        latencyMs: Number(data.latencyMs || 0),
+        tokensUsed: Number(data.tokensUsed || 0),
+        provider: String(data.provider || 'memoracx'),
+        status: (data.status as ActivityLogRecord['status']) || 'ok',
+        actorEmail: String(data.actorEmail || 'admin@memoracx.io'),
+        timestamp: formatTime(data.createdAt),
+        createdAtMs:
+          data.createdAt && typeof (data.createdAt as Timestamp).toMillis === 'function'
+            ? (data.createdAt as Timestamp).toMillis()
+            : undefined,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
   }
 }

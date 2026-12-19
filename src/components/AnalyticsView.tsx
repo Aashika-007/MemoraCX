@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowUpRight, Download } from 'lucide-react';
+import { ArrowUpRight, Download, UserCheck } from 'lucide-react';
 import { motion } from 'framer-motion';
 import {
   Area,
@@ -9,14 +9,25 @@ import {
   CartesianGrid,
   ComposedChart,
   Line,
+  LineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import { buildDailySeries, buildMonthlySeries } from '../lib/analyticsEngine';
+import {
+  buildCsatDistribution,
+  buildDailySeries,
+  buildMonthlySeries,
+  extractRecurringComplaints,
+  extractTopFaqTopics,
+  getRangeCutoffMs,
+  type DateRangeKey,
+} from '../lib/analyticsEngine';
 import { downloadReportFile } from '../lib/knowledgeEngine';
 import type {
+  ActivityEventType,
+  ActivityLogRecord,
   Conversation,
   ConversationCategory,
   Customer,
@@ -33,7 +44,9 @@ interface AnalyticsViewProps {
   memories: Memory[];
   knowledgeDocs: KnowledgeDoc[];
   events: SystemEvent[];
+  activityLogs?: ActivityLogRecord[];
   onOpenConversation: (conversationId: string) => void;
+  onAssignHandoff?: (conversationId: string, agent?: string) => void;
 }
 
 const TOOLTIP_STYLE = {
@@ -44,34 +57,133 @@ const TOOLTIP_STYLE = {
   fontSize: '12px',
 };
 
+const ALL_CATEGORIES: Array<'All' | ConversationCategory> = [
+  'All',
+  'Billing',
+  'Technical',
+  'Product',
+  'Account',
+  'Orders',
+  'Compliance',
+  'General',
+];
+
+const EVENT_LABELS: Record<'all' | ActivityEventType, string> = {
+  all: 'All events',
+  ai_response: 'AI replies',
+  kb_upload: 'KB uploads',
+  kb_retrieval: 'KB searches',
+  memory_op: 'Memory ops',
+  handoff: 'Handoffs',
+  csat_rating: 'CSAT',
+  api_error: 'Errors',
+};
+
 export function AnalyticsView({
   customers,
   conversations,
   memories,
   knowledgeDocs,
   events,
+  activityLogs = [],
   onOpenConversation,
+  onAssignHandoff,
 }: AnalyticsViewProps) {
   const [granularity, setGranularity] = useState<'daily' | 'monthly'>('daily');
-  const [tab, setTab] = useState<'trends' | 'usage' | 'categories'>('trends');
+  const [dateRange, setDateRange] = useState<DateRangeKey>('30D');
+  const [categoryFilter, setCategoryFilter] = useState<'All' | ConversationCategory>('All');
+  const [tab, setTab] = useState<'trends' | 'usage' | 'categories' | 'traceability'>('trends');
+  const [traceFilter, setTraceFilter] = useState<'all' | ActivityEventType>('all');
 
-  const series = useMemo(
+  const cutoffMs = useMemo(() => getRangeCutoffMs(dateRange), [dateRange]);
+
+  const scopedConversations = useMemo(
     () =>
-      granularity === 'daily'
-        ? buildDailySeries(customers, conversations, memories, events, 7)
-        : buildMonthlySeries(customers, conversations, memories, events, 6),
-    [granularity, customers, conversations, memories, events]
+      conversations.filter((c) => {
+        if (cutoffMs > 0 && c.updatedAt < cutoffMs) return false;
+        if (categoryFilter !== 'All' && (c.category ?? 'General') !== categoryFilter) {
+          return false;
+        }
+        return true;
+      }),
+    [conversations, cutoffMs, categoryFilter]
   );
+
+  const scopedCustomers = useMemo(
+    () =>
+      customers.filter(
+        (c) => cutoffMs === 0 || c.createdAtMs === undefined || c.createdAtMs >= cutoffMs
+      ),
+    [customers, cutoffMs]
+  );
+
+  const scopedMemories = useMemo(
+    () =>
+      memories.filter(
+        (m) => cutoffMs === 0 || m.createdAtMs === undefined || m.createdAtMs >= cutoffMs
+      ),
+    [memories, cutoffMs]
+  );
+
+  const scopedEvents = useMemo(
+    () =>
+      events.filter(
+        (e) => cutoffMs === 0 || e.createdAtMs === undefined || e.createdAtMs >= cutoffMs
+      ),
+    [events, cutoffMs]
+  );
+
+  const scopedLogs = useMemo(
+    () =>
+      activityLogs.filter((l) => {
+        if (cutoffMs > 0 && l.createdAtMs !== undefined && l.createdAtMs < cutoffMs) return false;
+        if (categoryFilter !== 'All' && l.category && l.category !== categoryFilter) return false;
+        return true;
+      }),
+    [activityLogs, cutoffMs, categoryFilter]
+  );
+
+  const series = useMemo(() => {
+    const daySpan = dateRange === '7D' ? 7 : dateRange === '30D' ? 14 : 30;
+    return granularity === 'daily'
+      ? buildDailySeries(
+          scopedCustomers,
+          scopedConversations,
+          scopedMemories,
+          scopedEvents,
+          daySpan,
+          scopedLogs
+        )
+      : buildMonthlySeries(
+          customers,
+          scopedConversations,
+          memories,
+          events,
+          6,
+          scopedLogs
+        );
+  }, [
+    granularity,
+    dateRange,
+    scopedCustomers,
+    customers,
+    scopedConversations,
+    scopedMemories,
+    memories,
+    scopedEvents,
+    events,
+    scopedLogs,
+  ]);
 
   const totalAiMessages = useMemo(
     () =>
-      conversations.reduce(
+      scopedConversations.reduce(
         (sum, c) =>
           sum +
           (c.aiMessageCount ?? c.messages.filter((m) => m.role === 'assistant').length),
         0
       ),
-    [conversations]
+    [scopedConversations]
   );
 
   const totalMemoryRecalls = useMemo(
@@ -79,7 +191,33 @@ export function AnalyticsView({
     [memories]
   );
 
-  const ratedConversations = conversations.filter(
+  const totalTokensUsed = useMemo(
+    () => scopedLogs.reduce((sum, l) => sum + l.tokensUsed, 0),
+    [scopedLogs]
+  );
+
+  const avgLatencyMs = useMemo(() => {
+    const samples = scopedLogs.filter((l) => l.latencyMs > 0);
+    if (samples.length === 0) return 0;
+    return Math.round(samples.reduce((s, l) => s + l.latencyMs, 0) / samples.length);
+  }, [scopedLogs]);
+
+  const totalApiCalls = useMemo(
+    () =>
+      scopedLogs.filter(
+        (l) => l.eventType === 'ai_response' || l.eventType === 'kb_retrieval'
+      ).length,
+    [scopedLogs]
+  );
+
+  const failedRequestsCount = useMemo(
+    () =>
+      scopedLogs.filter((l) => l.status === 'error' || l.eventType === 'api_error').length +
+      scopedEvents.filter((e) => e.severity === 'error').length,
+    [scopedLogs, scopedEvents]
+  );
+
+  const ratedConversations = scopedConversations.filter(
     (c) => typeof c.csatRating === 'number'
   );
   const avgCsatScore =
@@ -91,11 +229,11 @@ export function AnalyticsView({
       : '—';
 
   const unresolvedThreads = useMemo(
-    () => conversations.filter((c) => c.status !== 'Resolved' || c.handoffRequested),
-    [conversations]
+    () => scopedConversations.filter((c) => c.status !== 'Resolved' || c.handoffRequested),
+    [scopedConversations]
   );
 
-  const openErrorCount = events.filter(
+  const openErrorCount = scopedEvents.filter(
     (e) => !e.resolved && (e.severity === 'error' || e.severity === 'warning')
   ).length;
 
@@ -103,18 +241,35 @@ export function AnalyticsView({
     const order: ConversationCategory[] = [
       'Billing',
       'Technical',
+      'Product',
+      'Account',
       'Orders',
       'Compliance',
       'General',
     ];
     return order.map((cat) => ({
       category: cat,
-      count: conversations.filter((c) => (c.category ?? 'General') === cat).length,
-      handoffs: conversations.filter(
+      count: scopedConversations.filter((c) => (c.category ?? 'General') === cat).length,
+      handoffs: scopedConversations.filter(
         (c) => (c.category ?? 'General') === cat && c.handoffRequested
       ).length,
     }));
-  }, [conversations]);
+  }, [scopedConversations]);
+
+  const csatDistribution = useMemo(
+    () => buildCsatDistribution(scopedConversations),
+    [scopedConversations]
+  );
+
+  const faqTopics = useMemo(
+    () => extractTopFaqTopics(scopedConversations, 6),
+    [scopedConversations]
+  );
+
+  const recurringComplaints = useMemo(
+    () => extractRecurringComplaints(memories, scopedConversations, 5),
+    [memories, scopedConversations]
+  );
 
   const memoryCategoryDist = useMemo(() => {
     const order: MemoryCategory[] = ['Preference', 'Order', 'Issue', 'Interaction'];
@@ -129,6 +284,14 @@ export function AnalyticsView({
     });
   }, [memories]);
 
+  const visibleTraceLogs = useMemo(
+    () =>
+      traceFilter === 'all'
+        ? scopedLogs
+        : scopedLogs.filter((l) => l.eventType === traceFilter),
+    [scopedLogs, traceFilter]
+  );
+
   const handleExportCsv = () => {
     const header = [
       'Period',
@@ -137,23 +300,31 @@ export function AnalyticsView({
       'Conversations',
       'AI Messages',
       'Memories Added',
+      'KB Retrievals',
+      'API Calls',
+      'Tokens Used',
+      'Avg Latency (ms)',
       'Handoffs',
-      'Error Events',
+      'Failed Requests',
     ].join(',');
     const rows = series.map((p) =>
       [
-        p.label,
+        `"${p.label}"`,
         p.customers,
         p.cumulativeCustomers,
         p.conversations,
         p.aiMessages,
         p.memories,
+        p.kbRetrievals,
+        p.apiCalls,
+        p.tokensUsed,
+        p.avgLatencyMs,
         p.handoffs,
         p.failedEvents,
       ].join(',')
     );
     downloadReportFile(
-      `memoracx-live-analytics-${granularity}.csv`,
+      `memoracx-analytics-${dateRange.toLowerCase()}-${granularity}.csv`,
       [header, ...rows].join('\n'),
       'text/csv;charset=utf-8'
     );
@@ -163,12 +334,16 @@ export function AnalyticsView({
     const payload = {
       exportedAt: new Date().toISOString(),
       source: 'Cloud Firestore live records',
-      granularity,
+      filters: { dateRange, categoryFilter, granularity },
       summary: {
         totalCustomers: customers.length,
         activeCustomers: customers.filter((c) => c.status === 'Active').length,
-        totalConversations: conversations.length,
+        totalConversations: scopedConversations.length,
         totalAiMessages,
+        totalApiCalls,
+        totalTokensUsed,
+        avgLatencyMs,
+        failedRequests: failedRequestsCount,
         avgCsatStars: avgCsatScore,
         unresolvedThreads: unresolvedThreads.length,
         storedMemories: memories.length,
@@ -178,6 +353,9 @@ export function AnalyticsView({
       },
       series,
       categories: categoryBreakdown,
+      csatDistribution,
+      topFaqTopics: faqTopics,
+      recurringComplaints,
       memoryDistribution: memoryCategoryDist,
       unresolvedQueue: unresolvedThreads.map((c) => ({
         id: c.id,
@@ -187,10 +365,22 @@ export function AnalyticsView({
         status: c.status,
         csatRating: c.csatRating ?? null,
         handoffRequested: Boolean(c.handoffRequested),
+        handoffAgent: c.handoffAgent ?? null,
+      })),
+      traceabilityLogs: scopedLogs.slice(0, 60).map((l) => ({
+        id: l.id,
+        eventType: l.eventType,
+        summary: l.summary,
+        category: l.category ?? null,
+        provider: l.provider,
+        latencyMs: l.latencyMs,
+        tokensUsed: l.tokensUsed,
+        status: l.status,
+        timestamp: l.timestamp,
       })),
     };
     downloadReportFile(
-      `memoracx-live-report-${granularity}.json`,
+      `memoracx-report-${dateRange.toLowerCase()}-${granularity}.json`,
       JSON.stringify(payload, null, 2),
       'application/json'
     );
@@ -198,14 +388,14 @@ export function AnalyticsView({
 
   const metrics = [
     {
-      label: 'Registered customers',
-      value: customers.length.toLocaleString(),
-      note: `${customers.filter((c) => c.status === 'Active').length} active`,
+      label: 'Conversations & AI',
+      value: scopedConversations.length.toLocaleString(),
+      note: `${totalAiMessages} AI msgs · ${customers.length} accounts`,
     },
     {
-      label: 'AI-generated messages',
-      value: totalAiMessages.toLocaleString(),
-      note: `${conversations.length} conversations`,
+      label: 'Avg response latency',
+      value: avgLatencyMs > 0 ? `${avgLatencyMs}ms` : '—',
+      note: `${totalApiCalls} API calls · ${totalTokensUsed.toLocaleString()} tok`,
     },
     {
       label: 'Customer rating',
@@ -213,26 +403,66 @@ export function AnalyticsView({
       note: `${ratedConversations.length} rated threads`,
     },
     {
-      label: 'Unresolved & alerts',
+      label: 'Unresolved & errors',
       value: String(unresolvedThreads.length),
-      note: `${openErrorCount} open system alerts`,
+      note: `${failedRequestsCount} failed · ${openErrorCount} alerts`,
     },
   ];
 
   return (
     <div className="space-y-6">
-      {/* Header + Granularity + Exports */}
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+      {/* Header + Filters + Exports */}
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
         <div>
           <h1 className="font-display text-2xl font-semibold tracking-tight chrome-text sm:text-[28px]">
             Analytics
           </h1>
           <p className="mt-1 text-sm text-[#8d9bb2]">
-            Live database aggregations across {granularity === 'daily' ? 'the last 7 days' : 'the last 6 months'}.
+            Live Firestore &amp; audit telemetry across{' '}
+            {dateRange === 'ALL' ? 'all history' : `the last ${dateRange}`}
+            {categoryFilter !== 'All' ? ` · ${categoryFilter}` : ''}.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Date Range Filter */}
+          <div
+            className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-white/[0.02] p-0.5"
+            role="tablist"
+            aria-label="Date range"
+          >
+            {(['7D', '30D', '90D', 'ALL'] as DateRangeKey[]).map((r) => {
+              const active = dateRange === r;
+              return (
+                <button
+                  key={r}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setDateRange(r)}
+                  className={`chrome-focus rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    active ? 'chrome-surface text-[#07090d]' : 'text-[#8e9cb2] hover:text-white'
+                  }`}
+                >
+                  {r === 'ALL' ? 'All' : r}
+                </button>
+              );
+            })}
+          </div>
+
+          <select
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value as 'All' | ConversationCategory)}
+            aria-label="Filter analytics by category"
+            className="chrome-focus rounded-lg border border-white/10 bg-[#0b0e15] px-2.5 py-1.5 text-xs text-white"
+          >
+            {ALL_CATEGORIES.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat === 'All' ? 'All topics' : cat}
+              </option>
+            ))}
+          </select>
+
           <div
             className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-white/[0.02] p-0.5"
             role="tablist"
@@ -312,6 +542,7 @@ export function AnalyticsView({
             { id: 'trends', label: 'Growth & volume' },
             { id: 'usage', label: 'AI & memory usage' },
             { id: 'categories', label: 'Categories & handoff' },
+            { id: 'traceability', label: `Traceability (${scopedLogs.length})` },
           ] as const
         ).map((item) => (
           <button
@@ -337,36 +568,228 @@ export function AnalyticsView({
         ))}
       </div>
 
-      {/* TAB 1: Customer Growth & Conversation Volume */}
+      {/* TAB 1: Customer Growth, Conversation Volume & CSAT Distribution */}
       {tab === 'trends' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch">
+            <TiltGlassCard className="lg:col-span-6 p-6" maxTilt={1.2}>
+              <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
+                Customer growth
+              </h2>
+              <p className="mt-1 text-xs text-[#8493a9]">
+                Cumulative registered customers and new sign-ups ({granularity})
+              </p>
+              <div className="mt-5 h-[260px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={series} margin={{ top: 10, right: 8, left: -14, bottom: 0 }}>
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
+                    <XAxis dataKey="label" stroke="#75849a" fontSize={11} />
+                    <YAxis allowDecimals={false} stroke="#75849a" fontSize={11} />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
+                    <Bar
+                      dataKey="customers"
+                      name="New sign-ups"
+                      fill="rgba(148,163,184,0.45)"
+                      radius={[5, 5, 0, 0]}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="cumulativeCustomers"
+                      name="Total customers"
+                      stroke="#f1f5f9"
+                      strokeWidth={2.2}
+                      dot={{ r: 3.5, fill: '#f1f5f9' }}
+                    />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </TiltGlassCard>
+
+            <TiltGlassCard className="lg:col-span-6 p-6" maxTilt={1.2}>
+              <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
+                Conversation volume
+              </h2>
+              <p className="mt-1 text-xs text-[#8493a9]">
+                Threads updated and handoffs triggered ({granularity})
+              </p>
+              <div className="mt-5 h-[260px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={series} margin={{ top: 10, right: 10, left: -14, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="convTrendFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#e2e8f0" stopOpacity={0.34} />
+                        <stop offset="95%" stopColor="#e2e8f0" stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
+                    <XAxis dataKey="label" stroke="#75849a" fontSize={11} />
+                    <YAxis allowDecimals={false} stroke="#75849a" fontSize={11} />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
+                    <Area
+                      type="monotone"
+                      dataKey="conversations"
+                      name="Conversations"
+                      stroke="#f1f5f9"
+                      strokeWidth={2}
+                      fill="url(#convTrendFill)"
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="handoffs"
+                      name="Human handoffs"
+                      stroke="#fcd34d"
+                      strokeWidth={1.6}
+                      fill="rgba(252,211,77,0.12)"
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </TiltGlassCard>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
+            <TiltGlassCard className="lg:col-span-5 p-6" maxTilt={1}>
+              <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
+                CSAT rating distribution
+              </h2>
+              <p className="mt-1 text-xs text-[#8493a9]">
+                {ratedConversations.length} rated threads · avg {avgCsatScore} / 5
+              </p>
+              <div className="mt-4 h-[200px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={csatDistribution} margin={{ top: 10, right: 8, left: -20, bottom: 0 }}>
+                    <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
+                    <XAxis dataKey="stars" stroke="#75849a" fontSize={11} />
+                    <YAxis allowDecimals={false} stroke="#75849a" fontSize={11} />
+                    <Tooltip contentStyle={TOOLTIP_STYLE} />
+                    <Bar dataKey="count" name="Threads" fill="rgba(241,245,249,0.78)" radius={[5, 5, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </TiltGlassCard>
+
+            <TiltGlassCard className="lg:col-span-7 p-6" interactive={false}>
+              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
+                    Frequently asked topics
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#7c8ba2]">
+                    Extracted from live conversation text
+                  </p>
+                  <div className="mt-3 space-y-2">
+                    {faqTopics.length === 0 ? (
+                      <p className="text-xs text-[#75849a]">Not enough messages yet.</p>
+                    ) : (
+                      faqTopics.map((topic) => (
+                        <div
+                          key={topic.label}
+                          className="flex items-center justify-between gap-2 border-b border-white/[0.05] pb-2 text-xs"
+                        >
+                          <span className="text-[#dce3ee] truncate">
+                            {topic.label}
+                            <span className="ml-2 text-[#6f7f96]">{topic.category}</span>
+                          </span>
+                          <span className="font-mono text-[#9aa8bd] tabular shrink-0">
+                            {topic.count} threads
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
+                    Recurring complaints &amp; issues
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#7c8ba2]">
+                    From Hindsight issue memories &amp; open queue
+                  </p>
+                  <div className="mt-3 space-y-2">
+                    {recurringComplaints.length === 0 ? (
+                      <p className="text-xs text-[#75849a]">No recurring issues detected.</p>
+                    ) : (
+                      recurringComplaints.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 border-b border-white/[0.05] pb-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-[#dce3ee]">{item.title}</div>
+                            <div className="text-[11px] text-[#6f7f96]">{item.source}</div>
+                          </div>
+                          <span className="font-mono text-[#fcd34d] tabular shrink-0">
+                            {item.count}×
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            </TiltGlassCard>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: AI Latency, Tokens, API Usage & Memory Activity */}
+      {tab === 'usage' && (
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch">
           <TiltGlassCard className="lg:col-span-6 p-6" maxTilt={1.2}>
             <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
-              Customer growth
+              Response latency (ms)
             </h2>
             <p className="mt-1 text-xs text-[#8493a9]">
-              Cumulative registered customers and new sign-ups ({granularity})
+              Average {avgLatencyMs > 0 ? `${avgLatencyMs}ms` : '—'} from live audit logs
             </p>
-            <div className="mt-5 h-[260px] w-full">
+            <div className="mt-5 h-[250px] w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={series} margin={{ top: 10, right: 8, left: -14, bottom: 0 }}>
+                <LineChart data={series} margin={{ top: 10, right: 8, left: -10, bottom: 0 }}>
+                  <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
+                  <XAxis dataKey="label" stroke="#75849a" fontSize={11} />
+                  <YAxis allowDecimals={false} stroke="#75849a" fontSize={11} />
+                  <Tooltip contentStyle={TOOLTIP_STYLE} />
+                  <Line
+                    type="monotone"
+                    dataKey="avgLatencyMs"
+                    name="Avg latency (ms)"
+                    stroke="#f1f5f9"
+                    strokeWidth={2.2}
+                    dot={{ r: 3.5, fill: '#f1f5f9' }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </TiltGlassCard>
+
+          <TiltGlassCard className="lg:col-span-6 p-6" maxTilt={1.2}>
+            <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
+              Tokens, API usage &amp; failed requests
+            </h2>
+            <p className="mt-1 text-xs text-[#8493a9]">
+              {totalTokensUsed.toLocaleString()} tokens · {totalApiCalls} calls · {failedRequestsCount} failed
+            </p>
+            <div className="mt-5 h-[250px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={series} margin={{ top: 10, right: 8, left: -10, bottom: 0 }}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
                   <XAxis dataKey="label" stroke="#75849a" fontSize={11} />
                   <YAxis allowDecimals={false} stroke="#75849a" fontSize={11} />
                   <Tooltip contentStyle={TOOLTIP_STYLE} />
                   <Bar
-                    dataKey="customers"
-                    name="New sign-ups"
-                    fill="rgba(148,163,184,0.45)"
+                    dataKey="tokensUsed"
+                    name="Tokens used"
+                    fill="rgba(241,245,249,0.68)"
                     radius={[5, 5, 0, 0]}
                   />
                   <Line
                     type="monotone"
-                    dataKey="cumulativeCustomers"
-                    name="Total customers"
-                    stroke="#f1f5f9"
-                    strokeWidth={2.2}
-                    dot={{ r: 3.5, fill: '#f1f5f9' }}
+                    dataKey="failedEvents"
+                    name="Failed requests"
+                    stroke="#fcd34d"
+                    strokeWidth={2}
+                    dot={{ r: 3.5, fill: '#fcd34d' }}
                   />
                 </ComposedChart>
               </ResponsiveContainer>
@@ -375,58 +798,12 @@ export function AnalyticsView({
 
           <TiltGlassCard className="lg:col-span-6 p-6" maxTilt={1.2}>
             <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
-              Conversation volume
+              AI-generated messages &amp; KB searches
             </h2>
             <p className="mt-1 text-xs text-[#8493a9]">
-              Threads updated and handoffs triggered ({granularity})
+              {totalAiMessages} AI messages · {knowledgeDocs.reduce((s, d) => s + d.recallCount, 0)} KB citations
             </p>
-            <div className="mt-5 h-[260px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={series} margin={{ top: 10, right: 10, left: -14, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="convTrendFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#e2e8f0" stopOpacity={0.34} />
-                      <stop offset="95%" stopColor="#e2e8f0" stopOpacity={0.02} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
-                  <XAxis dataKey="label" stroke="#75849a" fontSize={11} />
-                  <YAxis allowDecimals={false} stroke="#75849a" fontSize={11} />
-                  <Tooltip contentStyle={TOOLTIP_STYLE} />
-                  <Area
-                    type="monotone"
-                    dataKey="conversations"
-                    name="Conversations"
-                    stroke="#f1f5f9"
-                    strokeWidth={2}
-                    fill="url(#convTrendFill)"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="handoffs"
-                    name="Human handoffs"
-                    stroke="#fcd34d"
-                    strokeWidth={1.6}
-                    fill="rgba(252,211,77,0.12)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          </TiltGlassCard>
-        </div>
-      )}
-
-      {/* TAB 2: AI Usage & Memory Activity */}
-      {tab === 'usage' && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-stretch">
-          <TiltGlassCard className="lg:col-span-6 p-6" maxTilt={1.2}>
-            <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
-              AI-generated messages &amp; errors
-            </h2>
-            <p className="mt-1 text-xs text-[#8493a9]">
-              {totalAiMessages} AI messages · {openErrorCount} open system alerts
-            </p>
-            <div className="mt-5 h-[260px] w-full">
+            <div className="mt-5 h-[250px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={series} margin={{ top: 10, right: 8, left: -14, bottom: 0 }}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
@@ -436,16 +813,16 @@ export function AnalyticsView({
                   <Bar
                     dataKey="aiMessages"
                     name="AI messages"
-                    fill="rgba(241,245,249,0.72)"
+                    fill="rgba(226,232,240,0.72)"
                     radius={[5, 5, 0, 0]}
                   />
                   <Line
                     type="monotone"
-                    dataKey="failedEvents"
-                    name="System error events"
-                    stroke="#fcd34d"
+                    dataKey="kbRetrievals"
+                    name="KB searches"
+                    stroke="#93c5fd"
                     strokeWidth={2}
-                    dot={{ r: 3.5, fill: '#fcd34d' }}
+                    dot={{ r: 3, fill: '#93c5fd' }}
                   />
                 </ComposedChart>
               </ResponsiveContainer>
@@ -459,7 +836,7 @@ export function AnalyticsView({
             <p className="mt-1 text-xs text-[#8493a9]">
               {memories.length} memories · {totalMemoryRecalls} total retrievals
             </p>
-            <div className="mt-5 h-[260px] w-full">
+            <div className="mt-5 h-[250px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={series} margin={{ top: 10, right: 8, left: -14, bottom: 0 }}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
@@ -487,9 +864,9 @@ export function AnalyticsView({
               Conversation categorization
             </h2>
             <p className="mt-1 text-xs text-[#8493a9]">
-              Live thread distribution from Firestore
+              Live thread distribution across all 7 support topics
             </p>
-            <div className="mt-5 h-[250px] w-full">
+            <div className="mt-5 h-[260px] w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={categoryBreakdown} margin={{ top: 10, right: 8, left: -16, bottom: 0 }}>
                   <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="3 6" />
@@ -542,15 +919,18 @@ export function AnalyticsView({
                 </p>
               ) : (
                 unresolvedThreads.map((conv) => (
-                  <button
+                  <div
                     key={conv.id}
-                    type="button"
-                    onClick={() => onOpenConversation(conv.id)}
-                    className="chrome-focus group flex w-full items-center justify-between gap-3 py-3.5 text-left transition-colors hover:bg-white/[0.02]"
+                    className="flex flex-wrap items-center justify-between gap-3 py-3.5"
                   >
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-[#edf2f8] truncate group-hover:text-white">
-                        {conv.title}
+                    <button
+                      type="button"
+                      onClick={() => onOpenConversation(conv.id)}
+                      className="chrome-focus group min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center gap-1.5 text-sm font-medium text-[#edf2f8] group-hover:text-white">
+                        <span className="truncate">{conv.title}</span>
+                        <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[#6e7e94] group-hover:text-white" />
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#7c8ba2]">
                         <span>{conv.customerName ?? 'Customer'}</span>
@@ -563,9 +943,19 @@ export function AnalyticsView({
                             : conv.status}
                         </span>
                       </div>
-                    </div>
-                    <ArrowUpRight className="h-4 w-4 shrink-0 text-[#6e7e94] group-hover:text-white" />
-                  </button>
+                    </button>
+
+                    {onAssignHandoff && !conv.handoffRequested && (
+                      <button
+                        type="button"
+                        onClick={() => onAssignHandoff(conv.id, 'Tier-2 Specialist')}
+                        className="chrome-focus inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-[#cbd5e1] hover:border-white/25 hover:text-white shrink-0"
+                      >
+                        <UserCheck className="h-3 w-3" />
+                        Assign human
+                      </button>
+                    )}
+                  </div>
                 ))
               )}
             </div>
@@ -580,12 +970,15 @@ export function AnalyticsView({
                 </p>
               ) : (
                 <div className="mt-2.5 space-y-2">
-                  {knowledgeDocs.slice(0, 4).map((d) => (
+                  {knowledgeDocs.slice(0, 5).map((d) => (
                     <div
                       key={d.id}
                       className="flex items-center justify-between gap-3 text-xs"
                     >
-                      <span className="truncate text-[#9aa8bd]">{d.title}</span>
+                      <span className="truncate text-[#9aa8bd]">
+                        {d.title}
+                        <span className="ml-2 text-[#64748b]">{d.chunkCount} chunks</span>
+                      </span>
                       <span className="font-mono text-[#dce3ee] tabular shrink-0">
                         {d.recallCount} recalls
                       </span>
@@ -596,6 +989,98 @@ export function AnalyticsView({
             </div>
           </TiltGlassCard>
         </div>
+      )}
+
+      {/* TAB 4: Traceable Audit Log */}
+      {tab === 'traceability' && (
+        <TiltGlassCard className="p-6" interactive={false}>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#f1f5f9]">
+                Traceable activity &amp; telemetry log
+              </h2>
+              <p className="mt-0.5 text-xs text-[#7c8ba2]">
+                Persisted in Firestore <span className="font-mono">activityLogs</span> · admin-only immutable audit trail
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {(['all', 'ai_response', 'kb_upload', 'kb_retrieval', 'memory_op', 'handoff', 'csat_rating', 'api_error'] as const).map(
+                (key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setTraceFilter(key)}
+                    className={`chrome-focus rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      traceFilter === key
+                        ? 'chrome-surface text-[#07090d]'
+                        : 'text-[#8e9cb2] hover:bg-white/[0.05] hover:text-white'
+                    }`}
+                  >
+                    {EVENT_LABELS[key]}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+
+          {visibleTraceLogs.length === 0 ? (
+            <p className="py-10 text-center text-sm text-[#7c8ba2]">
+              No matching audit records yet. Interactions, uploads, searches, and handoffs will appear here automatically.
+            </p>
+          ) : (
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-white/[0.06] text-[11px] text-[#7c8ba2]">
+                  <tr>
+                    <th className="py-2.5 pr-4 font-medium">Event</th>
+                    <th className="py-2.5 pr-4 font-medium">Summary</th>
+                    <th className="py-2.5 pr-4 font-medium">Provider</th>
+                    <th className="py-2.5 pr-4 font-medium text-right">Latency</th>
+                    <th className="py-2.5 pr-4 font-medium text-right">Tokens</th>
+                    <th className="py-2.5 font-medium text-right">Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  {visibleTraceLogs.map((entry) => (
+                    <tr key={entry.id} className="hover:bg-white/[0.02]">
+                      <td className="py-3 pr-4 font-mono text-[11px] text-[#cbd5e1] whitespace-nowrap">
+                        <span
+                          className={
+                            entry.status === 'error'
+                              ? 'text-[#fca5a5]'
+                              : entry.status === 'warning'
+                                ? 'text-[#fcd34d]'
+                                : 'text-[#dce3ee]'
+                          }
+                        >
+                          {EVENT_LABELS[entry.eventType]}
+                        </span>
+                      </td>
+                      <td className="py-3 pr-4 text-[#e2e8f0] max-w-[340px] truncate">
+                        {entry.summary}
+                        {entry.category ? (
+                          <span className="ml-2 text-[#6f7f96]">{entry.category}</span>
+                        ) : null}
+                      </td>
+                      <td className="py-3 pr-4 font-mono text-[11px] text-[#8d9bb2] whitespace-nowrap">
+                        {entry.provider}
+                      </td>
+                      <td className="py-3 pr-4 text-right font-mono text-[#9aa8bd] tabular whitespace-nowrap">
+                        {entry.latencyMs > 0 ? `${entry.latencyMs}ms` : '—'}
+                      </td>
+                      <td className="py-3 pr-4 text-right font-mono text-[#9aa8bd] tabular whitespace-nowrap">
+                        {entry.tokensUsed > 0 ? entry.tokensUsed.toLocaleString() : '—'}
+                      </td>
+                      <td className="py-3 text-right font-mono text-[#75849a] tabular whitespace-nowrap">
+                        {entry.timestamp}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </TiltGlassCard>
       )}
     </div>
   );

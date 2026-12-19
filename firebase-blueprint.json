@@ -136,7 +136,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["Billing", "Technical", "Orders", "Compliance", "General"]
+          "enum": ["Billing", "Technical", "Product", "Account", "Orders", "Compliance", "General"]
         },
         "csatRating": {
           "type": "integer"
@@ -433,6 +433,46 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "KnowledgeChunk": {
+      "title": "KnowledgeChunk",
+      "description": "Indexed chunk and compact embedding vector inside a knowledge base document.",
+      "type": "object",
+      "properties": {
+        "index": { "type": "integer" },
+        "heading": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "tokenCount": { "type": "integer" },
+        "embeddingJson": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["index", "heading", "text", "tokenCount", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Traceable audit and telemetry record for AI responses, retrievals, uploads, memory ops, and handoffs.",
+      "type": "object",
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "enum": ["ai_response", "memory_op", "kb_retrieval", "kb_upload", "handoff", "api_error", "csat_rating"]
+        },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": {
+          "type": "string",
+          "enum": ["Billing", "Technical", "Product", "Account", "Orders", "Compliance", "General"]
+        },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "docId": { "type": "string", "maxLength": 128 },
+        "latencyMs": { "type": "integer" },
+        "tokensUsed": { "type": "integer" },
+        "provider": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["ok", "warning", "error"] },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventType", "summary", "latencyMs", "tokensUsed", "provider", "status", "actorEmail", "createdAt"]
     }
   },
   "firestore": {
@@ -467,6 +507,14 @@
     "/knowledgeDocs/{docId}": {
       "schema": { "$ref": "#/entities/KnowledgeDocument" },
       "description": "Admin-managed company knowledge base document metadata and extraction summaries."
+    },
+    "/knowledgeDocs/{docId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/KnowledgeChunk" },
+      "description": "Admin-managed indexed chunks and compact embedding vectors for RAG retrieval."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Admin-only audit trail and performance telemetry records."
     }
   }
 }

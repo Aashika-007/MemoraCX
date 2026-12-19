@@ -11,6 +11,8 @@ import {
   SEED_SYSTEM_EVENTS,
 } from './data/seed';
 import type {
+  ActivityEventType,
+  ActivityLogRecord,
   AppView,
   Conversation,
   ConversationCategory,
@@ -32,6 +34,7 @@ import {
 import {
   appendConversationMessage,
   checkIsAdmin,
+  createActivityLogDoc,
   createConversation,
   createCustomerDoc,
   createKnowledgeDocRecord,
@@ -43,12 +46,14 @@ import {
   ensureCustomerProfile,
   getSystemConfigDoc,
   incrementMemoryRecallDoc,
+  listActivityLogs,
   listAllUsers,
   listConversationMessages,
   listConversations,
   listKnowledgeDocs,
   listMemories,
   listSystemEvents,
+  saveKnowledgeChunks,
   saveSystemConfigDoc,
   toggleEventResolvedDoc,
   toggleMemoryPinDoc,
@@ -58,9 +63,12 @@ import {
   updateCustomerStatus,
   updateKnowledgeDocRecord,
   updateMemoryDoc,
+  uploadKnowledgeFileToStorage,
 } from './lib/firestoreService';
 import {
+  removeTrustedKnowledgeDoc,
   syncMemoryToHindsight,
+  syncTrustedKnowledgeBase,
   type ExtractedMemoryCandidate,
 } from './lib/aiClient';
 import type { MemoryActivityEntry, RetrievalMatch } from './lib/memoryEngine';
@@ -132,6 +140,7 @@ export default function App() {
   const [systemConfig, setSystemConfig] = useState<SystemConfig>(SEED_SYSTEM_CONFIG);
   const [systemEvents, setSystemEvents] = useState<SystemEvent[]>([]);
   const [activityLog, setActivityLog] = useState<MemoryActivityEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<ActivityLogRecord[]>([]);
 
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
@@ -210,13 +219,14 @@ export default function App() {
       setDataLoading(true);
       setDataError(null);
       try {
-        const [fsUsers, fsConvs, fsMems, fsDocs, fsConfig, fsEvents] = await Promise.all([
+        const [fsUsers, fsConvs, fsMems, fsDocs, fsConfig, fsEvents, fsAudit] = await Promise.all([
           listAllUsers(),
           listConversations(),
           listMemories(),
           listKnowledgeDocs(),
           getSystemConfigDoc(),
           listSystemEvents(),
+          listActivityLogs(120).catch(() => []),
         ]);
         if (!active) return;
 
@@ -226,9 +236,13 @@ export default function App() {
         setMemories(fsMems);
         setKnowledgeDocs(fsDocs);
         setSystemEvents(fsEvents);
+        setAuditLogs(fsAudit);
         setActivityLog(buildMemoryActivityFromRecords(fsUsers, fsMems));
         if (fsConfig) {
           setSystemConfig(fsConfig);
+        }
+        if (fsDocs.length > 0) {
+          syncTrustedKnowledgeBase(fsDocs).catch(() => {});
         }
       } catch (err) {
         if (!active) return;
@@ -439,6 +453,42 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const recordAuditLog = useCallback(
+    async (input: {
+      eventType: ActivityEventType;
+      summary: string;
+      category?: ConversationCategory;
+      conversationId?: string;
+      customerId?: string;
+      docId?: string;
+      latencyMs?: number;
+      tokensUsed?: number;
+      provider?: string;
+      status?: 'ok' | 'warning' | 'error';
+    }) => {
+      if (!fbUser || !isAdmin) return;
+      try {
+        const saved = await createActivityLogDoc({
+          eventType: input.eventType,
+          summary: input.summary,
+          category: input.category,
+          conversationId: input.conversationId,
+          customerId: input.customerId,
+          docId: input.docId,
+          latencyMs: input.latencyMs ?? 0,
+          tokensUsed: input.tokensUsed ?? 0,
+          provider: input.provider ?? 'memoracx',
+          status: input.status ?? 'ok',
+          actorEmail: fbUser.email || 'admin@memoracx.io',
+        });
+        setAuditLogs((prev) => [saved, ...prev].slice(0, 120));
+      } catch {
+        // Non-blocking audit persistence
+      }
+    },
+    [fbUser, isAdmin]
+  );
+
   // Admin handlers (sync with Firestore cleanly when possible)
   const handleAddMemory = async (input: {
     customerId: string;
@@ -494,6 +544,13 @@ export default function App() {
       } catch {
         // Non-blocking when external Hindsight API is not configured
       }
+      void recordAuditLog({
+        eventType: 'memory_op',
+        summary: `Stored memory: ${input.title}`,
+        customerId: input.customerId,
+        provider: 'hindsight',
+        status: 'ok',
+      });
     }
     showToast('Memory saved');
   };
@@ -790,47 +847,98 @@ export default function App() {
     showToast(`Thread marked ${status}`);
   };
 
-  const handleAddKnowledgeDoc = async (docItem: KnowledgeDoc) => {
-    setKnowledgeDocs((prev) => [docItem, ...prev]);
+  const handleAddKnowledgeDoc = async (docItem: KnowledgeDoc, rawFile?: File | null) => {
+    let finalDoc = docItem;
+    let storageNote = '';
+
+    if (fbUser && isAdmin && rawFile) {
+      try {
+        const uploaded = await uploadKnowledgeFileToStorage(docItem.id, rawFile);
+        finalDoc = { ...finalDoc, storagePath: uploaded.storagePath };
+      } catch {
+        storageNote = ' (metadata & vectors saved; Storage bucket not yet enabled)';
+      }
+    }
+
+    setKnowledgeDocs((prev) => [finalDoc, ...prev]);
     if (fbUser && isAdmin) {
       try {
-        await createKnowledgeDocRecord(docItem);
-        showToast('Document indexed & saved to Firestore');
+        await createKnowledgeDocRecord(finalDoc);
+        if (finalDoc.chunks.length > 0) {
+          await saveKnowledgeChunks(finalDoc.id, finalDoc.chunks);
+        }
+        void recordAuditLog({
+          eventType: 'kb_upload',
+          summary: `Indexed ${finalDoc.title} (${finalDoc.chunkCount} chunks)`,
+          docId: finalDoc.id,
+          tokensUsed: finalDoc.tokenCount,
+          provider: finalDoc.embeddingProvider || 'local-dense-hash',
+          status: storageNote ? 'warning' : 'ok',
+        });
+        showToast(`Document indexed & saved${storageNote}`);
         return;
       } catch {
         // Keep local index if Firestore write fails
       }
     }
-    showToast(`Indexed ${docItem.fileName}`);
+    showToast(`Indexed ${finalDoc.fileName}`);
   };
 
-  const handleReindexKnowledgeDoc = async (docId: string) => {
+  const handleReindexKnowledgeDoc = async (
+    docId: string,
+    updated?: Partial<KnowledgeDoc>
+  ) => {
     const target = knowledgeDocs.find((d) => d.id === docId);
     if (!target) return;
+    const merged: KnowledgeDoc = {
+      ...target,
+      ...updated,
+      status:
+        (updated?.chunks ?? target.chunks).length > 0 ? 'Indexed' : 'Needs Review',
+      updatedAt: 'Just now',
+    };
     setKnowledgeDocs((prev) =>
-      prev.map((d) =>
-        d.id === docId
-          ? {
-              ...d,
-              status: d.chunks.length > 0 ? 'Indexed' : 'Needs Review',
-              updatedAt: 'Just now',
-            }
-          : d
-      )
+      prev.map((d) => (d.id === docId ? merged : d))
     );
     if (fbUser && isAdmin) {
       try {
         await updateKnowledgeDocRecord(docId, {
-          status: target.chunks.length > 0 ? 'Indexed' : 'Needs Review',
-          chunkCount: target.chunkCount,
-          tokenCount: target.tokenCount,
-          previewText: target.previewText,
+          status: merged.status,
+          chunkCount: merged.chunkCount,
+          tokenCount: merged.tokenCount,
+          previewText: merged.previewText,
+        });
+        if (updated?.chunks && updated.chunks.length > 0) {
+          await saveKnowledgeChunks(docId, updated.chunks);
+        }
+        void recordAuditLog({
+          eventType: 'kb_upload',
+          summary: `Re-indexed ${merged.title} (${merged.chunkCount} chunks)`,
+          docId: merged.id,
+          tokensUsed: merged.tokenCount,
+          provider: merged.embeddingProvider || 'local-dense-hash',
+          status: 'ok',
         });
       } catch {
         // Ignore seed-only records
       }
     }
     showToast(`Re-indexed ${target.title}`);
+  };
+
+  const handleLogKbRetrieval = (
+    query: string,
+    matchCount: number,
+    latencyMs: number,
+    provider: string
+  ) => {
+    void recordAuditLog({
+      eventType: 'kb_retrieval',
+      summary: `KB search "${query.slice(0, 80)}" (${matchCount} hits)`,
+      latencyMs,
+      provider,
+      status: matchCount > 0 ? 'ok' : 'warning',
+    });
   };
 
   const handleDeleteKnowledgeDoc = async (docId: string) => {
@@ -841,6 +949,7 @@ export default function App() {
       } catch {
         // Ignore seed-only records
       }
+      removeTrustedKnowledgeDoc(docId).catch(() => {});
     }
     showToast('Document removed from Knowledge Base');
   };
@@ -854,6 +963,7 @@ export default function App() {
       handoffAgent?: string;
     }
   ) => {
+    const targetConv = conversations.find((c) => c.id === id);
     setConversations((prev) =>
       prev.map((c) => (c.id === id ? { ...c, ...updates } : c))
     );
@@ -865,10 +975,28 @@ export default function App() {
       }
     }
     if (updates.handoffRequested === true) {
+      void recordAuditLog({
+        eventType: 'handoff',
+        summary: `Escalated "${targetConv?.title || id}" to ${updates.handoffAgent || 'Tier-2 Specialist'}`,
+        category: updates.category ?? targetConv?.category,
+        conversationId: id,
+        customerId: targetConv?.customerId,
+        provider: 'human-handoff',
+        status: 'warning',
+      });
       showToast('Escalated to Tier-2 human specialist');
     } else if (updates.handoffRequested === false) {
       showToast('Returned thread to AI assistant');
     } else if (typeof updates.csatRating === 'number') {
+      void recordAuditLog({
+        eventType: 'csat_rating',
+        summary: `Rated "${targetConv?.title || id}" ${updates.csatRating}/5 stars`,
+        category: updates.category ?? targetConv?.category,
+        conversationId: id,
+        customerId: targetConv?.customerId,
+        provider: 'csat',
+        status: updates.csatRating <= 2 ? 'warning' : 'ok',
+      });
       showToast(`CSAT rating saved (${updates.csatRating}/5)`);
     } else if (updates.category) {
       showToast(`Categorized as ${updates.category}`);
@@ -880,7 +1008,16 @@ export default function App() {
     text: string,
     recalledMemoryIds: string[],
     reply: string,
-    citedKnowledgeIds: string[] = []
+    citedKnowledgeIds: string[] = [],
+    pipelineMeta?: {
+      provider: string;
+      bankId: string;
+      latencyMs: number;
+      recallSource: string;
+      tokensUsed?: number;
+      autoCategory?: ConversationCategory;
+      insufficientKnowledge?: boolean;
+    }
   ) => {
     const stamp = new Date().toLocaleTimeString([], {
       hour: '2-digit',
@@ -888,6 +1025,7 @@ export default function App() {
     });
     const optimisticUserMsgId = `u-${Date.now()}`;
     const optimisticAssistantMsgId = `a-${Date.now() + 1}`;
+    const activeConv = conversations.find((c) => c.id === conversationId);
     setMemories((prev) =>
       prev.map((m) =>
         recalledMemoryIds.includes(m.id)
@@ -973,7 +1111,31 @@ export default function App() {
           content: reply,
           recalledMemoryIds,
         });
+        void recordAuditLog({
+          eventType: pipelineMeta ? 'ai_response' : 'api_error',
+          summary: pipelineMeta
+            ? `AI reply in "${activeConv?.title || conversationId}" (${citedKnowledgeIds.length} KB, ${recalledMemoryIds.length} mem)`
+            : `Fallback/error response in "${activeConv?.title || conversationId}"`,
+          category: pipelineMeta?.autoCategory ?? activeConv?.category,
+          conversationId,
+          customerId: activeConv?.customerId,
+          latencyMs: pipelineMeta?.latencyMs ?? 0,
+          tokensUsed: pipelineMeta?.tokensUsed ?? 0,
+          provider: pipelineMeta?.provider ?? 'error',
+          status: pipelineMeta
+            ? pipelineMeta.insufficientKnowledge
+              ? 'warning'
+              : 'ok'
+            : 'error',
+        });
       } catch (err) {
+        void recordAuditLog({
+          eventType: 'api_error',
+          summary: `Message sync failed in "${activeConv?.title || conversationId}"`,
+          conversationId,
+          provider: 'firestore',
+          status: 'error',
+        });
         showToast(
           err instanceof Error
             ? `Message sync failed: ${err.message}`
@@ -1378,6 +1540,7 @@ export default function App() {
                         onAddDoc={handleAddKnowledgeDoc}
                         onReindexDoc={handleReindexKnowledgeDoc}
                         onDeleteDoc={handleDeleteKnowledgeDoc}
+                        onLogKbRetrieval={handleLogKbRetrieval}
                       />
                     )}
 
@@ -1442,8 +1605,15 @@ export default function App() {
                         memories={memories}
                         knowledgeDocs={knowledgeDocs}
                         events={systemEvents}
+                        activityLogs={auditLogs}
                         onOpenConversation={(convId) =>
                           navigateSection('conversations', convId)
+                        }
+                        onAssignHandoff={(convId, agent) =>
+                          void handleUpdateConversationMeta(convId, {
+                            handoffRequested: true,
+                            handoffAgent: agent || 'Tier-2 Specialist',
+                          })
                         }
                       />
                     )}

@@ -82,8 +82,7 @@ async function callGroqChat(params: {
   }).finally(() => clearTimeout(timer));
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Groq API HTTP ${res.status}: ${errText.slice(0, 180)}`);
+    throw new Error(`Groq API returned HTTP ${res.status}.`);
   }
 
   const data = (await res.json()) as {
@@ -142,7 +141,11 @@ export async function generateSupportReply(input: {
   const systemContent = `${input.systemPrompt.trim()}
 
 CUSTOMER MEMORY BANK: ${input.bankId} (Account: ${input.customerName})
-You must ONLY use facts from this customer's isolated memory bank and the company knowledge base below. Never speculate about or mention any other customer.
+GROUNDING & SAFETY RULES:
+1. Prioritize verified COMPANY KNOWLEDGE BASE CONTEXT below over general assumptions.
+2. Only reference facts from this customer's isolated memory bank and the company knowledge base. Never mention or speculate about any other customer.
+3. Never invent unsupported policies, refund windows, pricing, SLAs, or product guarantees.
+4. If the available company knowledge base and customer memories do not contain enough information to answer accurately, clearly say so and suggest escalating to a human specialist.
 
 RECALLED CUSTOMER MEMORIES:
 ${memoryBlock}
@@ -187,10 +190,7 @@ ${kbBlock}`;
           Math.round((assembledPrompt.length + fallback.length) / 4)
         ),
         assembledPrompt,
-        warning:
-          err instanceof Error
-            ? `Groq request failed (${err.message}); showing grounded fallback reply.`
-            : 'Groq request failed; showing grounded fallback reply.',
+        warning: 'Live AI generation temporarily unavailable; showing grounded fallback reply.',
       };
     }
   }
@@ -232,7 +232,7 @@ function buildLocalGroundedReply(input: {
     );
   }
   if (parts.length === 0) {
-    return `I checked your isolated memory bank (${input.bankId}) and indexed company documentation, and did not find a matching prior record yet. Please share a bit more detail so I can help and retain what matters for future threads.`;
+    return `I checked your isolated memory bank (${input.bankId}) and indexed company documentation, and I do not have enough verified information to answer this accurately without guessing. Please share more detail or escalate this thread to a human specialist.`;
   }
   return parts.join(' ');
 }

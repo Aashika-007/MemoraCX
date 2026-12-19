@@ -1,4 +1,5 @@
 import type {
+  ActivityLogRecord,
   Conversation,
   Customer,
   KnowledgeDoc,
@@ -6,6 +7,8 @@ import type {
   NavSection,
   SystemEvent,
 } from '../types/memoracx';
+
+export type DateRangeKey = '7D' | '30D' | '90D' | 'ALL';
 
 export interface DerivedBucket {
   label: string;
@@ -16,6 +19,10 @@ export interface DerivedBucket {
   memories: number;
   handoffs: number;
   failedEvents: number;
+  avgLatencyMs: number;
+  tokensUsed: number;
+  apiCalls: number;
+  kbRetrievals: number;
 }
 
 export interface ActivityFeedItem {
@@ -43,7 +50,8 @@ export function buildDailySeries(
   conversations: Conversation[],
   memories: Memory[],
   events: SystemEvent[],
-  days = 7
+  days = 7,
+  activityLogs: ActivityLogRecord[] = []
 ): DerivedBucket[] {
   const now = new Date();
   const todayStart = startOfDay(now).getTime();
@@ -53,7 +61,9 @@ export function buildDailySeries(
     const start = todayStart - i * DAY_MS;
     const end = start + DAY_MS;
     const d = new Date(start);
-    const label = d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' });
+    const label = days > 14
+      ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+      : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' });
     buckets.push({ start, end, label });
   }
 
@@ -80,13 +90,30 @@ export function buildDailySeries(
       (m) => m.createdAtMs !== undefined && m.createdAtMs >= b.start && m.createdAtMs < b.end
     ).length;
     const handoffs = convsInBucket.filter((c) => c.handoffRequested).length;
-    const failedEvents = events.filter(
-      (e) =>
-        e.createdAtMs !== undefined &&
-        e.createdAtMs >= b.start &&
-        e.createdAtMs < b.end &&
-        e.severity === 'error'
+
+    const logsInBucket = activityLogs.filter(
+      (l) => l.createdAtMs !== undefined && l.createdAtMs >= b.start && l.createdAtMs < b.end
+    );
+    const latencyLogs = logsInBucket.filter((l) => l.latencyMs > 0);
+    const avgLatencyMs =
+      latencyLogs.length > 0
+        ? Math.round(latencyLogs.reduce((s, l) => s + l.latencyMs, 0) / latencyLogs.length)
+        : 0;
+    const tokensUsed = logsInBucket.reduce((s, l) => s + l.tokensUsed, 0);
+    const apiCalls = logsInBucket.filter(
+      (l) => l.eventType === 'ai_response' || l.eventType === 'kb_retrieval'
     ).length;
+    const kbRetrievals = logsInBucket.filter((l) => l.eventType === 'kb_retrieval').length;
+    const logErrors = logsInBucket.filter((l) => l.status === 'error' || l.eventType === 'api_error').length;
+
+    const failedEvents =
+      events.filter(
+        (e) =>
+          e.createdAtMs !== undefined &&
+          e.createdAtMs >= b.start &&
+          e.createdAtMs < b.end &&
+          e.severity === 'error'
+      ).length + logErrors;
 
     return {
       label: b.label,
@@ -97,6 +124,10 @@ export function buildDailySeries(
       memories: memsInBucket,
       handoffs,
       failedEvents,
+      avgLatencyMs,
+      tokensUsed,
+      apiCalls,
+      kbRetrievals,
     };
   });
 }
@@ -106,7 +137,8 @@ export function buildMonthlySeries(
   conversations: Conversation[],
   memories: Memory[],
   events: SystemEvent[],
-  months = 6
+  months = 6,
+  activityLogs: ActivityLogRecord[] = []
 ): DerivedBucket[] {
   const now = new Date();
   const buckets: Array<{ start: number; end: number; label: string }> = [];
@@ -144,13 +176,30 @@ export function buildMonthlySeries(
       (m) => m.createdAtMs !== undefined && m.createdAtMs >= b.start && m.createdAtMs < b.end
     ).length;
     const handoffs = convsInBucket.filter((c) => c.handoffRequested).length;
-    const failedEvents = events.filter(
-      (e) =>
-        e.createdAtMs !== undefined &&
-        e.createdAtMs >= b.start &&
-        e.createdAtMs < b.end &&
-        e.severity === 'error'
+
+    const logsInBucket = activityLogs.filter(
+      (l) => l.createdAtMs !== undefined && l.createdAtMs >= b.start && l.createdAtMs < b.end
+    );
+    const latencyLogs = logsInBucket.filter((l) => l.latencyMs > 0);
+    const avgLatencyMs =
+      latencyLogs.length > 0
+        ? Math.round(latencyLogs.reduce((s, l) => s + l.latencyMs, 0) / latencyLogs.length)
+        : 0;
+    const tokensUsed = logsInBucket.reduce((s, l) => s + l.tokensUsed, 0);
+    const apiCalls = logsInBucket.filter(
+      (l) => l.eventType === 'ai_response' || l.eventType === 'kb_retrieval'
     ).length;
+    const kbRetrievals = logsInBucket.filter((l) => l.eventType === 'kb_retrieval').length;
+    const logErrors = logsInBucket.filter((l) => l.status === 'error' || l.eventType === 'api_error').length;
+
+    const failedEvents =
+      events.filter(
+        (e) =>
+          e.createdAtMs !== undefined &&
+          e.createdAtMs >= b.start &&
+          e.createdAtMs < b.end &&
+          e.severity === 'error'
+      ).length + logErrors;
 
     return {
       label: b.label,
@@ -161,6 +210,10 @@ export function buildMonthlySeries(
       memories: memsInBucket,
       handoffs,
       failedEvents,
+      avgLatencyMs,
+      tokensUsed,
+      apiCalls,
+      kbRetrievals,
     };
   });
 }
@@ -236,4 +289,101 @@ export function buildRecentActivityFeed(
   }
 
   return items.sort((a, b) => b.sortMs - a.sortMs).slice(0, limitCount);
+}
+
+export interface TopicInsightItem {
+  label: string;
+  count: number;
+  category: string;
+}
+
+const INSIGHT_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'what', 'when', 'where',
+  'your', 'about', 'have', 'does', 'did', 'can', 'our', 'are', 'you', 'will',
+  'please', 'any', 'into', 'over', 'also', 'just', 'how', 'who', 'was', 'were',
+  'thread', 'support', 'new', 'help', 'question', 'issue', 'need', 'want',
+]);
+
+export function extractTopFaqTopics(
+  conversations: Conversation[],
+  limitCount = 6
+): TopicInsightItem[] {
+  const counts = new Map<string, { count: number; category: string }>();
+  for (const c of conversations) {
+    const sample = [
+      c.title,
+      ...c.messages.filter((m) => m.role === 'user').map((m) => m.content),
+    ].join(' ');
+    const terms = Array.from(
+      new Set(
+        sample
+          .toLowerCase()
+          .split(/[^a-z0-9#_-]+/)
+          .filter((w) => w.length >= 4 && !INSIGHT_STOP_WORDS.has(w))
+      )
+    );
+    for (const term of terms) {
+      const prev = counts.get(term);
+      counts.set(term, {
+        count: (prev?.count ?? 0) + 1,
+        category: prev?.category || c.category || 'General',
+      });
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, limitCount)
+    .map(([label, meta]) => ({ label, count: meta.count, category: meta.category }));
+}
+
+export function extractRecurringComplaints(
+  memories: Memory[],
+  conversations: Conversation[],
+  limitCount = 5
+): Array<{ id: string; title: string; source: string; count: number }> {
+  const issueMap = new Map<string, { id: string; title: string; source: string; count: number }>();
+
+  for (const m of memories.filter((item) => item.category === 'Issue')) {
+    const key = m.title.toLowerCase().trim();
+    const prev = issueMap.get(key);
+    issueMap.set(key, {
+      id: m.id,
+      title: m.title,
+      source: 'Hindsight issue memory',
+      count: (prev?.count ?? 0) + Math.max(1, m.recallCount),
+    });
+  }
+
+  for (const c of conversations.filter((item) => item.status !== 'Resolved' || item.handoffRequested)) {
+    const key = c.title.toLowerCase().trim();
+    if (!issueMap.has(key)) {
+      issueMap.set(key, {
+        id: c.id,
+        title: c.title,
+        source: c.handoffRequested ? 'Escalated thread' : 'Unresolved thread',
+        count: 1,
+      });
+    }
+  }
+
+  return Array.from(issueMap.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, limitCount);
+}
+
+export function buildCsatDistribution(
+  conversations: Conversation[]
+): Array<{ stars: string; count: number }> {
+  return [1, 2, 3, 4, 5].map((n) => ({
+    stars: `${n}★`,
+    count: conversations.filter((c) => c.csatRating === n).length,
+  }));
+}
+
+export function getRangeCutoffMs(range: DateRangeKey): number {
+  const now = Date.now();
+  if (range === '7D') return now - 7 * DAY_MS;
+  if (range === '30D') return now - 30 * DAY_MS;
+  if (range === '90D') return now - 90 * DAY_MS;
+  return 0;
 }
