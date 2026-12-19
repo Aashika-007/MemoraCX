@@ -20,8 +20,6 @@ export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const BOOTSTRAPPED_ADMIN_EMAIL = 'b.aashikareddy123@gmail.com';
-
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',

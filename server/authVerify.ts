@@ -1,79 +1,150 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { checkFirestoreAdminDoc } from './firestoreRest.js';
 
 interface FirebaseProjectConfig {
   projectId: string;
 }
 
+export type AdminResolutionSource = 'allowlist' | 'firestore' | 'none';
+
 export interface VerifiedFirebaseToken {
   uid: string;
   email: string;
   emailVerified: boolean;
+  displayName: string;
   isAdmin: boolean;
+  role: 'admin' | 'customer';
+  adminSource: AdminResolutionSource;
   idToken: string;
 }
 
+export type TokenVerifierFn = (idToken: string) => Promise<DecodedIdToken>;
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Server-side bootstrap fallback used ONLY when neither ADMIN_EMAILS nor
+// BOOTSTRAPPED_ADMIN_EMAIL is defined in the runtime environment.
 const DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL = 'b.aashikareddy123@gmail.com';
-const CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
 let cachedProjectId: string | null = null;
-let cachedCerts: Record<string, string> = {};
-let certsExpiresAt = 0;
+let cachedAdminApp: App | null = null;
 
-// Short-lived cache for delegated /admins/{uid} lookups to limit Firestore reads
+// Short-lived cache for delegated /admins/{uid} lookups to limit Firestore reads.
+// ADMIN_EMAILS allowlist checks are NEVER cached so env updates apply immediately.
 const adminDocCache = new Map<string, { isAdmin: boolean; expiresAt: number }>();
 
-function getBootstrappedAdminEmail(): string {
-  return (process.env.BOOTSTRAPPED_ADMIN_EMAIL || DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL)
+export function normalizeEmail(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
     .trim()
     .toLowerCase();
 }
 
-function getProjectId(): string {
-  if (cachedProjectId) return cachedProjectId;
-  if (process.env.FIREBASE_PROJECT_ID) {
-    cachedProjectId = process.env.FIREBASE_PROJECT_ID.trim();
-    return cachedProjectId;
+function isBasicEmail(email: string): boolean {
+  return (
+    email.length >= 3 &&
+    email.length <= 254 &&
+    !email.includes(' ') &&
+    email.includes('@') &&
+    email.indexOf('@') === email.lastIndexOf('@') &&
+    email.slice(email.indexOf('@') + 1).includes('.')
+  );
+}
+
+/**
+ * Parses the server-side administrator email allowlist from `ADMIN_EMAILS`
+ * (comma/semicolon/whitespace separated) and optional legacy
+ * `BOOTSTRAPPED_ADMIN_EMAIL`.
+ *
+ * When either env var is explicitly set (including an empty string), ONLY the
+ * configured environment values are used and the default fallback is disabled.
+ */
+export function getAdminEmailAllowlist(): {
+  emails: Set<string>;
+  source: 'env' | 'default';
+} {
+  const hasAdminEmailsEnv = process.env.ADMIN_EMAILS !== undefined;
+  const hasLegacyEnv = process.env.BOOTSTRAPPED_ADMIN_EMAIL !== undefined;
+
+  if (hasAdminEmailsEnv || hasLegacyEnv) {
+    const combined = [
+      process.env.ADMIN_EMAILS || '',
+      process.env.BOOTSTRAPPED_ADMIN_EMAIL || '',
+    ].join(',');
+    const emails = new Set<string>();
+    for (const part of combined.split(/[,;\s]+/)) {
+      const normalized = normalizeEmail(part);
+      if (isBasicEmail(normalized)) {
+        emails.add(normalized);
+      }
+    }
+    return { emails, source: 'env' };
   }
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  const raw = fs.readFileSync(configPath, 'utf8');
-  const parsed = JSON.parse(raw) as FirebaseProjectConfig;
-  if (!parsed.projectId || typeof parsed.projectId !== 'string') {
+
+  return {
+    emails: new Set([normalizeEmail(DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL)]),
+    source: 'default',
+  };
+}
+
+function readProjectIdFromConfigFile(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(__dirname, 'firebase-applet-config.json'),
+    path.resolve(__dirname, '../firebase-applet-config.json'),
+  ];
+  for (const configPath of candidates) {
+    try {
+      if (!fs.existsSync(configPath)) continue;
+      const raw = fs.readFileSync(configPath, 'utf8');
+      const parsed = JSON.parse(raw) as FirebaseProjectConfig;
+      if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+        return parsed.projectId.trim();
+      }
+    } catch {
+      // Try next candidate path
+    }
+  }
+  return null;
+}
+
+export function getFirebaseProjectId(): string {
+  if (cachedProjectId) return cachedProjectId;
+
+  const envProjectId = (
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.GCLOUD_PROJECT ||
+    ''
+  ).trim();
+
+  const resolved = envProjectId || readProjectIdFromConfigFile();
+  if (!resolved) {
     throw new Error('Firebase projectId is not configured.');
   }
-  cachedProjectId = parsed.projectId.trim();
+  cachedProjectId = resolved;
   return cachedProjectId;
 }
 
-async function getGoogleCerts(forceRefresh = false): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (!forceRefresh && now < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
-    return cachedCerts;
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
-  const res = await fetch(CERTS_URL, { signal: controller.signal }).finally(() =>
-    clearTimeout(timer)
-  );
-  if (!res.ok) {
-    throw new Error('Unable to fetch Firebase public signing certificates.');
-  }
-  const cacheControl = res.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-  const maxAgeSec = maxAgeMatch ? Math.min(3600, Number(maxAgeMatch[1])) : 300;
-  cachedCerts = (await res.json()) as Record<string, string>;
-  certsExpiresAt = now + Math.max(60, maxAgeSec) * 1000;
-  return cachedCerts;
-}
-
-function base64UrlDecode(input: string): Buffer {
-  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
-  const padding = normalized.length % 4;
-  const padded = padding === 0 ? normalized : normalized + '='.repeat(4 - padding);
-  return Buffer.from(padded, 'base64');
+/**
+ * Initializes Firebase Admin SDK once per process / serverless cold start.
+ *
+ * Uses only `{ projectId }` so ID token verification (`verifyIdToken`) works
+ * identically in local dev, AI Studio preview, and Vercel production without
+ * requiring a private service-account key or IAM privileges.
+ */
+export function getFirebaseAdminApp(): App {
+  if (cachedAdminApp) return cachedAdminApp;
+  const projectId = getFirebaseProjectId();
+  cachedAdminApp = getApps().length > 0 ? getApp() : initializeApp({ projectId });
+  return cachedAdminApp;
 }
 
 export function sanitizeIdentifier(raw: string): string {
@@ -99,14 +170,24 @@ async function resolveAdminStatus(
   email: string,
   emailVerified: boolean,
   idToken: string
-): Promise<boolean> {
-  if (!emailVerified) return false;
-  if (email === getBootstrappedAdminEmail()) return true;
+): Promise<{ isAdmin: boolean; source: AdminResolutionSource }> {
+  // Unverified email addresses can never receive administrator privileges.
+  if (!emailVerified) {
+    return { isAdmin: false, source: 'none' };
+  }
+
+  // Always evaluate ADMIN_EMAILS dynamically so config updates take effect immediately.
+  const allowlist = getAdminEmailAllowlist();
+  if (email && allowlist.emails.has(email)) {
+    return { isAdmin: true, source: 'allowlist' };
+  }
 
   const now = Date.now();
   const cached = adminDocCache.get(uid);
   if (cached && cached.expiresAt > now) {
-    return cached.isAdmin;
+    return cached.isAdmin
+      ? { isAdmin: true, source: 'firestore' }
+      : { isAdmin: false, source: 'none' };
   }
 
   const isDelegatedAdmin = await checkFirestoreAdminDoc(uid, idToken);
@@ -115,105 +196,85 @@ async function resolveAdminStatus(
       if (v.expiresAt <= now) adminDocCache.delete(k);
     }
   }
-  adminDocCache.set(uid, { isAdmin: isDelegatedAdmin, expiresAt: now + 30_000 });
-  return isDelegatedAdmin;
+  // Cache positive hits slightly longer than negatives so newly granted admins propagate fast.
+  adminDocCache.set(uid, {
+    isAdmin: isDelegatedAdmin,
+    expiresAt: now + (isDelegatedAdmin ? 30_000 : 5_000),
+  });
+  return isDelegatedAdmin
+    ? { isAdmin: true, source: 'firestore' }
+    : { isAdmin: false, source: 'none' };
+}
+
+async function defaultVerifyIdToken(idToken: string): Promise<DecodedIdToken> {
+  const adminAuth = getAuth(getFirebaseAdminApp());
+  return adminAuth.verifyIdToken(idToken);
+}
+
+// Injectable test hook so automated unit tests can verify RBAC & header handling
+// without minting live Google private keys.
+let activeTokenVerifier: TokenVerifierFn = defaultVerifyIdToken;
+
+export function setTokenVerifierForTests(verifier: TokenVerifierFn | null): void {
+  activeTokenVerifier = verifier ?? defaultVerifyIdToken;
+}
+
+export function clearAdminCacheForTests(): void {
+  adminDocCache.clear();
+  cachedProjectId = null;
+  cachedAdminApp = null;
 }
 
 /**
- * Cryptographically verifies a Firebase Auth RS256 ID token against Google's
- * public x509 certificates without requiring a private service account key,
- * and checks both bootstrapped and Firestore-delegated admin privileges.
+ * Verifies a Firebase Auth ID token using the Firebase Admin SDK and resolves
+ * administrator status strictly from verified token claims + server-side
+ * `ADMIN_EMAILS` allowlist or authorized Firestore `/admins/{uid}` document.
  */
 export async function verifyFirebaseBearerToken(
   authHeader: string | undefined
 ): Promise<VerifiedFirebaseToken> {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  if (!authHeader || typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
     throw new Error('Missing Authorization Bearer token.');
   }
   const token = authHeader.slice(7).trim();
   if (token.length === 0 || token.length > 4096) {
     throw new Error('Invalid Firebase ID token length.');
   }
-  const parts = token.split('.');
-  if (parts.length !== 3) {
+  if (token.split('.').length !== 3) {
     throw new Error('Malformed Firebase ID token.');
   }
 
-  const [headerB64, payloadB64, sigB64] = parts;
-  let header: { alg?: string; kid?: string };
-  let payload: {
-    iss?: string;
-    aud?: string;
-    sub?: string;
-    exp?: number;
-    iat?: number;
-    auth_time?: number;
-    email?: string;
-    email_verified?: boolean;
-  };
+  let decoded: DecodedIdToken;
   try {
-    header = JSON.parse(base64UrlDecode(headerB64).toString('utf8'));
-    payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
+    decoded = await activeTokenVerifier(token);
   } catch {
-    throw new Error('Malformed Firebase ID token encoding.');
+    throw new Error('Invalid or expired Firebase ID token.');
   }
 
-  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
-    throw new Error('Unsupported token signature algorithm.');
-  }
-
-  let certs = await getGoogleCerts(false);
-  let certPem = certs[header.kid];
-  if (!certPem) {
-    certs = await getGoogleCerts(true);
-    certPem = certs[header.kid];
-  }
-  if (!certPem) {
-    throw new Error('Unknown Firebase signing key.');
-  }
-
-  const verifier = crypto.createVerify('RSA-SHA256');
-  verifier.update(`${headerB64}.${payloadB64}`);
-  verifier.end();
-  const valid = verifier.verify(certPem, base64UrlDecode(sigB64));
-  if (!valid) {
-    throw new Error('Invalid Firebase ID token signature.');
-  }
-
-  const projectId = getProjectId();
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.aud !== projectId) {
-    throw new Error('Token audience mismatch.');
-  }
-  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
-    throw new Error('Token issuer mismatch.');
-  }
-  if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) {
+  if (!decoded || typeof decoded.uid !== 'string' || !decoded.uid.trim() || decoded.uid.length > 128) {
     throw new Error('Token missing valid subject.');
   }
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-    throw new Error('Firebase ID token has expired.');
-  }
-  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
-    throw new Error('Invalid token issued-at timestamp.');
-  }
-  if (
-    typeof payload.auth_time === 'number' &&
-    payload.auth_time > nowSec + 300
-  ) {
-    throw new Error('Invalid token auth_time claim.');
-  }
 
-  const uid = sanitizeIdentifier(payload.sub);
-  const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : '';
-  const emailVerified = payload.email_verified === true;
-  const isAdmin = await resolveAdminStatus(uid, email, emailVerified, token);
+  const uid = sanitizeIdentifier(decoded.uid);
+  const email = normalizeEmail(decoded.email);
+  const emailVerified = decoded.email_verified === true;
+  const displayName =
+    typeof decoded.name === 'string' && decoded.name.trim()
+      ? decoded.name.trim().slice(0, 100)
+      : email
+        ? email.split('@')[0].slice(0, 100)
+        : 'Account';
+
+  const adminStatus = await resolveAdminStatus(uid, email, emailVerified, token);
 
   return {
     uid,
     email,
     emailVerified,
-    isAdmin,
+    displayName,
+    isAdmin: adminStatus.isAdmin,
+    role: adminStatus.isAdmin ? 'admin' : 'customer',
+    adminSource: adminStatus.source,
     idToken: token,
   };
 }

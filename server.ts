@@ -111,6 +111,13 @@ const authStatusLimiter = rateLimit(
     message: 'Too many status checks. Please wait briefly before retrying.',
   })
 );
+const adminAuthLimiter = rateLimit(
+  buildRateLimitOptions({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    limit: readRateLimitEnv('RATE_LIMIT_ADMIN_ME_MAX', 60),
+    message: 'Too many administrator verification requests. Please wait briefly before retrying.',
+  })
+);
 const aiRespondLimiter = rateLimit(
   buildRateLimitOptions({
     windowMs: RATE_LIMIT_WINDOW_MS,
@@ -326,21 +333,29 @@ async function authenticate(req: Request, res: Response): Promise<VerifiedFireba
   }
 }
 
-async function requireAdminMiddleware(
+/**
+ * Reusable administrator authorization middleware.
+ * 1) Verifies the Firebase ID token via Firebase Admin SDK (`401` on missing/invalid/expired).
+ * 2) Enforces verified email + server-side `isAdmin` status (`403` otherwise).
+ * 3) Never trusts email, UID, role, or isAdmin supplied in the request body or headers.
+ */
+export async function requireAdmin(
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> {
   const user = await authenticate(req, res);
   if (!user) return;
-  if (!user.isAdmin) {
+  if (!user.emailVerified || !user.isAdmin) {
     res.status(403).json({ error: 'Administrator privileges required.' });
     return;
   }
-  if (!enforceUserRateLimit(res, 'kb-admin', user.uid, 60_000, 25)) return;
+  if (!enforceUserRateLimit(res, 'admin', user.uid, 60_000, 60)) return;
   res.locals.authUser = user;
   next();
 }
+
+const requireAdminMiddleware = requireAdmin;
 
 async function resolveUserOrgId(user: VerifiedFirebaseToken): Promise<{
   orgId: string;
@@ -361,6 +376,30 @@ async function resolveUserOrgId(user: VerifiedFirebaseToken): Promise<{
     status: 'Active',
   };
 }
+
+/**
+ * Protected administrator identity & role endpoint.
+ * Returns 401 when unauthenticated/invalid token, 403 for non-admin accounts,
+ * and a safe verified profile + role object for authorized administrators.
+ */
+app.get('/api/admin/me', adminAuthLimiter, requireAdmin, async (req: Request, res: Response) => {
+  const user = res.locals.authUser as VerifiedFirebaseToken;
+  const orgContext = await resolveUserOrgId(user);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    uid: user.uid,
+    email: user.email,
+    emailVerified: user.emailVerified,
+    displayName:
+      orgContext.displayName && orgContext.displayName !== 'Customer'
+        ? orgContext.displayName
+        : user.displayName,
+    role: 'admin',
+    isAdmin: true,
+    orgId: orgContext.orgId,
+    adminSource: user.adminSource,
+  });
+});
 
 /**
  * Integration status endpoint.

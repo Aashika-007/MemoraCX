@@ -1,3 +1,4 @@
+import type { User } from 'firebase/auth';
 import { auth } from './firebase';
 import type {
   ChatMessage,
@@ -92,6 +93,88 @@ async function getBearerHeaders(): Promise<Record<string, string>> {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
   };
+}
+
+export interface AdminSessionProfile {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  displayName: string;
+  role: 'admin';
+  isAdmin: true;
+  orgId: string;
+  adminSource: 'allowlist' | 'firestore';
+}
+
+export type AdminSessionResult =
+  | { ok: true; profile: AdminSessionProfile }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Verifies administrator privileges strictly against the protected backend
+ * `GET /api/admin/me` endpoint. Retries once with a forced token refresh on 401
+ * to gracefully recover from expired cached tokens on page reload.
+ */
+export async function fetchAdminSession(
+  user?: User | null,
+  forceRefresh = false
+): Promise<AdminSessionResult> {
+  const activeUser = user ?? auth.currentUser;
+  if (!activeUser) {
+    return { ok: false, status: 401, error: 'Authentication required.' };
+  }
+
+  const requestOnce = async (refresh: boolean): Promise<AdminSessionResult> => {
+    const token = await activeUser.getIdToken(refresh);
+    const res = await fetch('/api/admin/me', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      cache: 'no-store',
+    });
+
+    if (res.ok) {
+      const data = (await res.json()) as Partial<AdminSessionProfile>;
+      if (data && data.isAdmin === true && data.role === 'admin' && typeof data.uid === 'string') {
+        return {
+          ok: true,
+          profile: {
+            uid: data.uid,
+            email: typeof data.email === 'string' ? data.email : '',
+            emailVerified: data.emailVerified === true,
+            displayName: typeof data.displayName === 'string' ? data.displayName : 'Administrator',
+            role: 'admin',
+            isAdmin: true,
+            orgId: typeof data.orgId === 'string' ? data.orgId : '',
+            adminSource: data.adminSource === 'firestore' ? 'firestore' : 'allowlist',
+          },
+        };
+      }
+      return { ok: false, status: 403, error: 'Administrator privileges required.' };
+    }
+
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    return {
+      ok: false,
+      status: res.status,
+      error: errBody.error || (res.status === 403 ? 'Administrator privileges required.' : 'Authentication required.'),
+    };
+  };
+
+  try {
+    const first = await requestOnce(forceRefresh);
+    if (!first.ok && first.status === 401 && !forceRefresh) {
+      return await requestOnce(true);
+    }
+    return first;
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error: 'Unable to verify administrator session with the server.',
+    };
+  }
 }
 
 export async function fetchAiStatus(): Promise<AiIntegrationStatus> {

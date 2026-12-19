@@ -33,7 +33,6 @@ import {
 } from './lib/firebase';
 import {
   appendConversationMessage,
-  checkIsAdmin,
   createActivityLogDoc,
   createConversation,
   createCustomerDoc,
@@ -65,9 +64,11 @@ import {
   updateMemoryDoc,
 } from './lib/firestoreService';
 import {
+  fetchAdminSession,
   removeTrustedKnowledgeDoc,
   syncMemoryToHindsight,
   syncTrustedKnowledgeBase,
+  type AdminSessionProfile,
   type ExtractedMemoryCandidate,
 } from './lib/aiClient';
 import type { MemoryActivityEntry, RetrievalMatch } from './lib/memoryEngine';
@@ -127,9 +128,12 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [fbUser, setFbUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [adminProfile, setAdminProfile] = useState<AdminSessionProfile | null>(null);
   const [customerProfile, setCustomerProfile] = useState<Customer | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const authCheckSeqRef = useRef(0);
+  const activeUidRef = useRef<string | null>(null);
 
   // Admin workspace data (strictly hydrated from Cloud Firestore — zero silent seed data)
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -174,13 +178,32 @@ export default function App() {
     testConnection();
   }, []);
 
-  // Auth readiness & strict RBAC check
+  const clearAdminWorkspaceState = useCallback(() => {
+    setCustomers([]);
+    setMemories([]);
+    setKnowledgeDocs([]);
+    setConversations([]);
+    setSystemEvents([]);
+    setActivityLog([]);
+    setAuditLogs([]);
+    setDataError(null);
+    setFocusedEntityId(undefined);
+    loadedConvIdsRef.current = new Set();
+  }, []);
+
+  // Auth readiness & backend-verified RBAC check via GET /api/admin/me
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      const seq = ++authCheckSeqRef.current;
+      const previousUid = activeUidRef.current;
+      activeUidRef.current = user?.uid ?? null;
       setFbUser(user);
+
       if (!user) {
         setIsAdmin(false);
+        setAdminProfile(null);
         setCustomerProfile(null);
+        clearAdminWorkspaceState();
         setAuthReady(true);
         setView((prev) =>
           prev === 'admin' ? 'admin-login' : prev === 'customer-portal' ? 'frontpage' : prev
@@ -188,27 +211,46 @@ export default function App() {
         return;
       }
 
+      // Immediately clear previous account's privileges and admin data when switching users
+      if (previousUid && previousUid !== user.uid) {
+        setIsAdmin(false);
+        setAdminProfile(null);
+        setCustomerProfile(null);
+        clearAdminWorkspaceState();
+      }
+
       try {
-        const [adminFlag, profile] = await Promise.all([
-          checkIsAdmin(user),
+        const [adminSession, profile] = await Promise.all([
+          fetchAdminSession(user),
           ensureCustomerProfile(user).catch(() => null),
         ]);
-        setIsAdmin(adminFlag);
-        setCustomerProfile(profile);
+        if (seq !== authCheckSeqRef.current) return;
 
-        if (adminFlag) {
+        setCustomerProfile(profile);
+        if (adminSession.ok) {
+          setIsAdmin(true);
+          setAdminProfile(adminSession.profile);
           setView((prev) => (prev === 'admin-login' ? 'admin' : prev));
         } else {
+          setIsAdmin(false);
+          setAdminProfile(null);
+          clearAdminWorkspaceState();
           setView((prev) => (prev === 'admin' ? 'admin-login' : prev));
         }
       } catch {
+        if (seq !== authCheckSeqRef.current) return;
         setIsAdmin(false);
+        setAdminProfile(null);
+        clearAdminWorkspaceState();
+        setView((prev) => (prev === 'admin' ? 'admin-login' : prev));
       } finally {
-        setAuthReady(true);
+        if (seq === authCheckSeqRef.current) {
+          setAuthReady(true);
+        }
       }
     });
     return () => unsubscribe();
-  }, []);
+  }, [clearAdminWorkspaceState]);
 
   // Hydrate Admin Dashboard strictly from Cloud Firestore when verified admin enters dashboard
   useEffect(() => {
@@ -419,14 +461,28 @@ export default function App() {
     setAuthBusy(true);
     try {
       const cred = await signInWithGoogle();
-      const adminOk = await checkIsAdmin(cred.user);
-      setIsAdmin(adminOk);
-      if (adminOk) {
+      const seq = ++authCheckSeqRef.current;
+      activeUidRef.current = cred.user.uid;
+      setFbUser(cred.user);
+
+      // Force a fresh Firebase ID token and verify admin status strictly via backend API
+      const adminSession = await fetchAdminSession(cred.user, true);
+      if (seq !== authCheckSeqRef.current) return;
+
+      if (adminSession.ok) {
+        setIsAdmin(true);
+        setAdminProfile(adminSession.profile);
         setView('admin');
         window.location.hash = '#admin';
         showToast('Signed in as administrator');
       } else {
+        setIsAdmin(false);
+        setAdminProfile(null);
+        clearAdminWorkspaceState();
         setView('admin-login');
+        if (adminSession.status !== 403) {
+          setAuthError(adminSession.error);
+        }
       }
     } catch (err) {
       setAuthError(
@@ -438,9 +494,15 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    authCheckSeqRef.current += 1;
+    activeUidRef.current = null;
     await signOutUser();
+    setFbUser(null);
     setIsAdmin(false);
+    setAdminProfile(null);
     setCustomerProfile(null);
+    setAuthError(null);
+    clearAdminWorkspaceState();
     setView('frontpage');
     window.location.hash = '';
     showToast('Signed out');
@@ -1460,7 +1522,7 @@ export default function App() {
                 setView('frontpage');
                 window.location.hash = '';
               }}
-              adminEmail={fbUser.email}
+              adminEmail={adminProfile?.email ?? fbUser.email}
               counts={{
                 memories: memories.length,
                 knowledgeDocs: knowledgeDocs.length,

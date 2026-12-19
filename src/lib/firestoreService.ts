@@ -17,7 +17,6 @@ import {
 } from 'firebase/firestore';
 import { ref as storageRef, uploadBytes } from 'firebase/storage';
 import {
-  BOOTSTRAPPED_ADMIN_EMAIL,
   db,
   handleFirestoreError,
   OperationType,
@@ -68,22 +67,6 @@ function formatTime(ts: unknown): string {
       .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }
   return 'Now';
-}
-
-/** Check if the authenticated Firebase user has trusted Admin RBAC privilege. */
-export async function checkIsAdmin(user: User | null): Promise<boolean> {
-  if (!user || !user.emailVerified) return false;
-  if (user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
-    return true;
-  }
-  const path = `admins/${user.uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
-    return snap.exists();
-  } catch {
-    // Non-admins get denied or absent doc — strictly treat as false
-    return false;
-  }
 }
 
 /** Ensure a customer profile exists in Firestore with immutable role='customer'. */
