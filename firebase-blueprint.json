@@ -1,0 +1,472 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator directory granting role-based access to the MemoraCX admin dashboard.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Customer or administrator profile stored with strict PII isolation and immutable role controls.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "company": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["customer", "admin"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Pending", "Suspended"]
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["Starter", "Growth", "Enterprise"]
+        },
+        "bankId": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "resolvedCount": {
+          "type": "integer"
+        },
+        "conversationCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "company",
+        "role",
+        "status",
+        "plan",
+        "bankId",
+        "resolvedCount",
+        "conversationCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Support conversation header owned by a customer account and manageable by administrators.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "customerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["Web Chat", "Email", "API"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Open", "Follow-up", "Resolved"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Billing", "Technical", "Orders", "Compliance", "General"]
+        },
+        "csatRating": {
+          "type": "integer"
+        },
+        "handoffRequested": {
+          "type": "boolean"
+        },
+        "handoffAgent": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "messageCount": {
+          "type": "integer"
+        },
+        "aiMessageCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "customerName",
+        "customerEmail",
+        "title",
+        "channel",
+        "status",
+        "messageCount",
+        "aiMessageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Individual message inside a support conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "authorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "recalledMemoryIds": {
+          "type": "array",
+          "description": "Bounded list (max 10) of referenced memory IDs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["authorId", "role", "content", "createdAt"]
+    },
+    "MemoryRecord": {
+      "title": "MemoryRecord",
+      "description": "Long-term customer memory record modeled after Hindsight customer memory banks.",
+      "type": "object",
+      "properties": {
+        "customerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bankId": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Preference", "Order", "Issue", "Interaction"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "recallCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "customerId",
+        "bankId",
+        "category",
+        "title",
+        "text",
+        "source",
+        "pinned",
+        "recallCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Administrator-only AI inference and memory configuration (Groq + Hindsight).",
+      "type": "object",
+      "properties": {
+        "groqModel": {
+          "type": "string",
+          "enum": [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "mixtral-8x7b-32768"
+          ]
+        },
+        "temperature": {
+          "type": "number"
+        },
+        "maxTokens": {
+          "type": "integer"
+        },
+        "systemPrompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 3000
+        },
+        "recallTopK": {
+          "type": "integer"
+        },
+        "recallThreshold": {
+          "type": "number"
+        },
+        "memoryEnabled": {
+          "type": "boolean"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "groqModel",
+        "temperature",
+        "maxTokens",
+        "systemPrompt",
+        "recallTopK",
+        "recallThreshold",
+        "memoryEnabled",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "SystemEvent": {
+      "title": "SystemEvent",
+      "description": "Administrator-only API error and system health event log.",
+      "type": "object",
+      "properties": {
+        "serviceName": {
+          "type": "string",
+          "enum": ["Groq API", "Hindsight", "Firebase Auth", "Cloud Firestore"]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["info", "warning", "error"]
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "resolved": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["serviceName", "severity", "code", "message", "resolved", "createdAt", "updatedAt"]
+    },
+    "KnowledgeDocument": {
+      "title": "KnowledgeDocument",
+      "description": "Company knowledge base document metadata and extracted preview for grounded AI retrieval.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "fileType": {
+          "type": "string",
+          "enum": ["PDF", "DOCX", "TXT", "MD"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Policies", "Billing", "Product", "Technical", "FAQ"]
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Indexed", "Processing", "Needs Review"]
+        },
+        "chunkCount": {
+          "type": "integer"
+        },
+        "tokenCount": {
+          "type": "integer"
+        },
+        "previewText": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "storagePath": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "uploadedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "recallCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "fileName",
+        "fileType",
+        "category",
+        "sizeBytes",
+        "status",
+        "chunkCount",
+        "tokenCount",
+        "previewText",
+        "uploadedBy",
+        "recallCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator UIDs."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Isolated customer and admin user profiles with PII."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Customer support conversation headers."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Ordered message subcollection protected by parent ownership."
+    },
+    "/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryRecord" },
+      "description": "Hindsight-style customer memory bank entries."
+    },
+    "/systemConfig/{configId}": {
+      "schema": { "$ref": "#/entities/SystemConfig" },
+      "description": "Admin-only AI support configuration."
+    },
+    "/systemEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/SystemEvent" },
+      "description": "Admin-only API errors and system health events."
+    },
+    "/knowledgeDocs/{docId}": {
+      "schema": { "$ref": "#/entities/KnowledgeDocument" },
+      "description": "Admin-managed company knowledge base document metadata and extraction summaries."
+    }
+  }
+}

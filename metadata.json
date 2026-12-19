@@ -1,0 +1,6 @@
+{
+  "name": "MemoraCX",
+  "description": "Liquid-chrome obsidian dashboard for MemoraCX — customer support intelligence with persistent memory recall, conversations, customer directory, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

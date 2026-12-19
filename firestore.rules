@@ -1,0 +1,384 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() >= 3 && email.size() <= 200 && email.matches('^.+@.+\\..+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'b.aashikareddy123@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // Validation Blueprints
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'label', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidEmail(data.email)
+        && (!('label' in data) || (data.label is string && data.label.size() <= 100))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'company', 'role', 'status',
+          'plan', 'bankId', 'resolvedCount', 'conversationCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'company', 'role', 'status',
+          'plan', 'bankId', 'resolvedCount', 'conversationCount', 'createdAt', 'updatedAt', 'lastActiveAt'
+        ])
+        && isValidId(data.uid)
+        && isValidEmail(data.email)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.company is string && data.company.size() <= 100
+        && data.role in ['customer', 'admin']
+        && data.status in ['Active', 'Pending', 'Suspended']
+        && data.plan in ['Starter', 'Growth', 'Enterprise']
+        && data.bankId is string && data.bankId.size() >= 1 && data.bankId.size() <= 160 && data.bankId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.resolvedCount is int && data.resolvedCount >= 0 && data.resolvedCount <= 1000000
+        && data.conversationCount is int && data.conversationCount >= 0 && data.conversationCount <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('lastActiveAt' in data) || data.lastActiveAt is timestamp);
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+          'ownerId', 'customerName', 'customerEmail', 'title', 'channel',
+          'status', 'messageCount', 'aiMessageCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'customerName', 'customerEmail', 'title', 'channel',
+          'status', 'category', 'csatRating', 'handoffRequested', 'handoffAgent',
+          'messageCount', 'aiMessageCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && isValidEmail(data.customerEmail)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.channel in ['Web Chat', 'Email', 'API']
+        && data.status in ['Open', 'Follow-up', 'Resolved']
+        && (!('category' in data) || data.category in ['Billing', 'Technical', 'Orders', 'Compliance', 'General'])
+        && (!('csatRating' in data) || (data.csatRating is int && data.csatRating >= 1 && data.csatRating <= 5))
+        && (!('handoffRequested' in data) || data.handoffRequested is bool)
+        && (!('handoffAgent' in data) || (data.handoffAgent is string && data.handoffAgent.size() <= 100))
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 100000
+        && data.aiMessageCount is int && data.aiMessageCount >= 0 && data.aiMessageCount <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['authorId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'role', 'content', 'recalledMemoryIds', 'createdAt'])
+        && isValidId(data.authorId)
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 4000
+        && (!('recalledMemoryIds' in data) || (
+          data.recalledMemoryIds is list
+          && data.recalledMemoryIds.size() <= 10
+          && (data.recalledMemoryIds.size() == 0 || (data.recalledMemoryIds[0] is string && data.recalledMemoryIds[0].size() <= 128))
+        ))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMemory(data) {
+      return data.keys().hasAll([
+          'customerId', 'bankId', 'category', 'title', 'text',
+          'source', 'pinned', 'recallCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'customerId', 'bankId', 'category', 'title', 'text',
+          'source', 'pinned', 'recallCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.customerId)
+        && data.bankId is string && data.bankId.size() >= 1 && data.bankId.size() <= 160 && data.bankId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.category in ['Preference', 'Order', 'Issue', 'Interaction']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000
+        && data.source is string && data.source.size() <= 120
+        && data.pinned is bool
+        && data.recallCount is int && data.recallCount >= 0 && data.recallCount <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSystemConfig(data) {
+      return data.keys().hasAll([
+          'groqModel', 'temperature', 'maxTokens', 'systemPrompt',
+          'recallTopK', 'recallThreshold', 'memoryEnabled', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'groqModel', 'temperature', 'maxTokens', 'systemPrompt',
+          'recallTopK', 'recallThreshold', 'memoryEnabled', 'updatedBy', 'updatedAt'
+        ])
+        && data.groqModel in ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768']
+        && data.temperature is number && data.temperature >= 0 && data.temperature <= 2
+        && data.maxTokens is int && data.maxTokens >= 128 && data.maxTokens <= 8192
+        && data.systemPrompt is string && data.systemPrompt.size() >= 1 && data.systemPrompt.size() <= 3000
+        && data.recallTopK is int && data.recallTopK >= 1 && data.recallTopK <= 20
+        && data.recallThreshold is number && data.recallThreshold >= 0 && data.recallThreshold <= 1
+        && data.memoryEnabled is bool
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSystemEvent(data) {
+      return data.keys().hasAll(['serviceName', 'severity', 'code', 'message', 'resolved', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['serviceName', 'severity', 'code', 'message', 'resolved', 'createdAt', 'updatedAt'])
+        && data.serviceName in ['Groq API', 'Hindsight', 'Firebase Auth', 'Cloud Firestore']
+        && data.severity in ['info', 'warning', 'error']
+        && data.code is string && data.code.size() <= 40
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.resolved is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKnowledgeDoc(data) {
+      return data.keys().hasAll([
+          'title', 'fileName', 'fileType', 'category', 'sizeBytes',
+          'status', 'chunkCount', 'tokenCount', 'previewText',
+          'uploadedBy', 'recallCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'title', 'fileName', 'fileType', 'category', 'sizeBytes',
+          'status', 'chunkCount', 'tokenCount', 'previewText', 'storagePath',
+          'uploadedBy', 'recallCount', 'createdAt', 'updatedAt'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180
+        && data.fileType in ['PDF', 'DOCX', 'TXT', 'MD']
+        && data.category in ['Policies', 'Billing', 'Product', 'Technical', 'FAQ']
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 52428800
+        && data.status in ['Indexed', 'Processing', 'Needs Review']
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 10000
+        && data.tokenCount is int && data.tokenCount >= 0 && data.tokenCount <= 1000000
+        && data.previewText is string && data.previewText.size() <= 2000
+        && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 300))
+        && data.uploadedBy is string && data.uploadedBy.size() >= 1 && data.uploadedBy.size() <= 128
+        && data.recallCount is int && data.recallCount >= 0 && data.recallCount <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Trusted Admins Collection
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminId)
+        && isAdmin()
+        && isValidAdmin(incoming())
+        && incoming().uid == adminId
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    // Users Collection (PII Isolated, Zero Self-Promotion)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isValidUser(incoming())
+        && isVerified()
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().role == 'customer' && incoming().status == 'Active')
+          || (isAdmin() && incoming().role == 'customer')
+        );
+      allow update: if isValidId(userId)
+        && isValidUser(incoming())
+        && isVerified()
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().bankId == existing().bankId
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'company', 'lastActiveAt', 'updatedAt']))
+          || (isAdmin()
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'company', 'status', 'plan', 'resolvedCount', 'conversationCount', 'lastActiveAt', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Conversations Collection
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && (isAdmin() || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(conversationId)
+        && isValidConversation(incoming())
+        && isVerified()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().ownerId == request.auth.uid || isAdmin());
+      allow update: if isValidId(conversationId)
+        && isValidConversation(incoming())
+        && isVerified()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'category', 'csatRating', 'handoffRequested', 'handoffAgent', 'messageCount', 'aiMessageCount', 'updatedAt']))
+          || (isOwner(existing().ownerId)
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'csatRating', 'handoffRequested', 'messageCount', 'aiMessageCount', 'updatedAt']))
+        );
+      allow delete: if isValidId(conversationId) && (isAdmin() || (isVerified() && existing().ownerId == request.auth.uid));
+
+      // Messages Subcollection (Master Gate: fetches parent conversation)
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isSignedIn() && (
+          isAdmin() || get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid
+        );
+        allow list: if isSignedIn() && (
+          isAdmin() || get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid
+        );
+        allow create: if isValidId(conversationId) && isValidId(messageId)
+          && isValidMessage(incoming())
+          && isVerified()
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && (
+            (isAdmin() && incoming().authorId == request.auth.uid)
+            || (get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid
+              && incoming().authorId == request.auth.uid)
+          );
+        allow update: if false;
+        allow delete: if isValidId(conversationId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    // Customer Memories Collection (Hindsight Bank Schema)
+    match /memories/{memoryId} {
+      allow get: if isValidId(memoryId) && (isAdmin() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(memoryId)
+        && isValidMemory(incoming())
+        && isVerified()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isAdmin() || incoming().customerId == request.auth.uid);
+      allow update: if isValidId(memoryId)
+        && isValidMemory(incoming())
+        && isVerified()
+        && incoming().customerId == existing().customerId
+        && incoming().bankId == existing().bankId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'text', 'source', 'pinned', 'recallCount', 'updatedAt']))
+          || (isOwner(existing().customerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'text', 'updatedAt']))
+        );
+      allow delete: if isValidId(memoryId) && (isAdmin() || (isVerified() && existing().customerId == request.auth.uid));
+    }
+
+    // Admin-Only AI Configuration
+    match /systemConfig/{configId} {
+      allow get: if isValidId(configId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(configId)
+        && isAdmin()
+        && isValidSystemConfig(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(configId)
+        && isAdmin()
+        && isValidSystemConfig(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'groqModel', 'temperature', 'maxTokens', 'systemPrompt',
+          'recallTopK', 'recallThreshold', 'memoryEnabled', 'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if isValidId(configId) && isAdmin();
+    }
+
+    // Admin-Only API Errors & System Health Logs
+    match /systemEvents/{eventId} {
+      allow get: if isValidId(eventId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(eventId)
+        && isAdmin()
+        && isValidSystemEvent(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(eventId)
+        && isAdmin()
+        && isValidSystemEvent(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'updatedAt']);
+      allow delete: if isValidId(eventId) && isAdmin();
+    }
+
+    // Admin-Only Knowledge Base Document Metadata
+    match /knowledgeDocs/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(docId)
+        && isAdmin()
+        && isValidKnowledgeDoc(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && isAdmin()
+        && isValidKnowledgeDoc(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'status', 'chunkCount', 'tokenCount',
+          'previewText', 'storagePath', 'recallCount', 'updatedAt'
+        ]);
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+  }
+}
