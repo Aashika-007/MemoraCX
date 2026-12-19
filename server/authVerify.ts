@@ -9,7 +9,7 @@ interface FirebaseProjectConfig {
   projectId: string;
 }
 
-export type AdminResolutionSource = 'allowlist' | 'firestore' | 'none';
+export type AdminResolutionSource = 'custom-claim' | 'allowlist' | 'firestore' | 'none';
 
 export interface VerifiedFirebaseToken {
   uid: string;
@@ -26,10 +26,6 @@ export type TokenVerifierFn = (idToken: string) => Promise<DecodedIdToken>;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// Server-side bootstrap fallback used ONLY when neither ADMIN_EMAILS nor
-// BOOTSTRAPPED_ADMIN_EMAIL is defined in the runtime environment.
-const DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL = 'b.aashikareddy123@gmail.com';
 
 let cachedProjectId: string | null = null;
 let cachedAdminApp: App | null = null;
@@ -59,39 +55,34 @@ function isBasicEmail(email: string): boolean {
 }
 
 /**
- * Parses the server-side administrator email allowlist from `ADMIN_EMAILS`
- * (comma/semicolon/whitespace separated) and optional legacy
- * `BOOTSTRAPPED_ADMIN_EMAIL`.
- *
- * When either env var is explicitly set (including an empty string), ONLY the
- * configured environment values are used and the default fallback is disabled.
+ * Parses the server-side administrator email allowlist strictly from
+ * `ADMIN_EMAILS` (comma/semicolon/whitespace separated) and optional legacy
+ * `BOOTSTRAPPED_ADMIN_EMAIL`. Fails closed (empty set) when neither env var
+ * is configured — zero administrator emails are hardcoded in source code.
  */
 export function getAdminEmailAllowlist(): {
   emails: Set<string>;
-  source: 'env' | 'default';
+  source: 'env' | 'none';
 } {
-  const hasAdminEmailsEnv = process.env.ADMIN_EMAILS !== undefined;
-  const hasLegacyEnv = process.env.BOOTSTRAPPED_ADMIN_EMAIL !== undefined;
+  const hasAdminEmailsEnv = Boolean(process.env.ADMIN_EMAILS?.trim());
+  const hasLegacyEnv = Boolean(process.env.BOOTSTRAPPED_ADMIN_EMAIL?.trim());
 
-  if (hasAdminEmailsEnv || hasLegacyEnv) {
-    const combined = [
-      process.env.ADMIN_EMAILS || '',
-      process.env.BOOTSTRAPPED_ADMIN_EMAIL || '',
-    ].join(',');
-    const emails = new Set<string>();
-    for (const part of combined.split(/[,;\s]+/)) {
-      const normalized = normalizeEmail(part);
-      if (isBasicEmail(normalized)) {
-        emails.add(normalized);
-      }
-    }
-    return { emails, source: 'env' };
+  if (!hasAdminEmailsEnv && !hasLegacyEnv) {
+    return { emails: new Set<string>(), source: 'none' };
   }
 
-  return {
-    emails: new Set([normalizeEmail(DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL)]),
-    source: 'default',
-  };
+  const combined = [
+    process.env.ADMIN_EMAILS || '',
+    process.env.BOOTSTRAPPED_ADMIN_EMAIL || '',
+  ].join(',');
+  const emails = new Set<string>();
+  for (const part of combined.split(/[,;\s]+/)) {
+    const normalized = normalizeEmail(part);
+    if (isBasicEmail(normalized)) {
+      emails.add(normalized);
+    }
+  }
+  return { emails, source: 'env' };
 }
 
 function readProjectIdFromConfigFile(): string | null {
@@ -169,6 +160,7 @@ async function resolveAdminStatus(
   uid: string,
   email: string,
   emailVerified: boolean,
+  hasAdminCustomClaim: boolean,
   idToken: string
 ): Promise<{ isAdmin: boolean; source: AdminResolutionSource }> {
   // Unverified email addresses can never receive administrator privileges.
@@ -176,7 +168,12 @@ async function resolveAdminStatus(
     return { isAdmin: false, source: 'none' };
   }
 
-  // Always evaluate ADMIN_EMAILS dynamically so config updates take effect immediately.
+  // Primary trusted source: Firebase Admin SDK custom claim (`admin: true`)
+  if (hasAdminCustomClaim) {
+    return { isAdmin: true, source: 'custom-claim' };
+  }
+
+  // Secondary env-only bootstrap allowlist (evaluated dynamically per request)
   const allowlist = getAdminEmailAllowlist();
   if (email && allowlist.emails.has(email)) {
     return { isAdmin: true, source: 'allowlist' };
@@ -258,6 +255,7 @@ export async function verifyFirebaseBearerToken(
   const uid = sanitizeIdentifier(decoded.uid);
   const email = normalizeEmail(decoded.email);
   const emailVerified = decoded.email_verified === true;
+  const hasAdminCustomClaim = decoded.admin === true;
   const displayName =
     typeof decoded.name === 'string' && decoded.name.trim()
       ? decoded.name.trim().slice(0, 100)
@@ -265,7 +263,13 @@ export async function verifyFirebaseBearerToken(
         ? email.split('@')[0].slice(0, 100)
         : 'Account';
 
-  const adminStatus = await resolveAdminStatus(uid, email, emailVerified, token);
+  const adminStatus = await resolveAdminStatus(
+    uid,
+    email,
+    emailVerified,
+    hasAdminCustomClaim,
+    token
+  );
 
   return {
     uid,

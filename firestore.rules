@@ -37,12 +37,12 @@ service cloud.firestore {
       return email is string && email.size() >= 3 && email.size() <= 200 && email.matches('^.+@.+\\..+$');
     }
 
-    function isBootstrappedAdmin() {
-      return isVerified() && 'email' in request.auth.token && request.auth.token.email.lower() == 'b.aashikareddy123@gmail.com';
+    function hasAdminClaim() {
+      return isVerified() && 'admin' in request.auth.token && request.auth.token.admin == true;
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() ||
+      return hasAdminClaim() ||
         (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
@@ -255,7 +255,7 @@ service cloud.firestore {
         && incoming().uid == adminId
         && incoming().createdAt == request.time;
       allow update: if false;
-      allow delete: if isValidId(adminId) && isBootstrappedAdmin();
+      allow delete: if isValidId(adminId) && hasAdminClaim();
     }
 
     // Users Collection (PII Isolated, Zero Self-Promotion)

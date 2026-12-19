@@ -103,7 +103,7 @@ export interface AdminSessionProfile {
   role: 'admin';
   isAdmin: true;
   orgId: string;
-  adminSource: 'allowlist' | 'firestore';
+  adminSource: 'custom-claim' | 'allowlist' | 'firestore';
 }
 
 export type AdminSessionResult =
@@ -147,7 +147,10 @@ export async function fetchAdminSession(
             role: 'admin',
             isAdmin: true,
             orgId: typeof data.orgId === 'string' ? data.orgId : '',
-            adminSource: data.adminSource === 'firestore' ? 'firestore' : 'allowlist',
+            adminSource:
+              data.adminSource === 'custom-claim' || data.adminSource === 'firestore'
+                ? data.adminSource
+                : 'allowlist',
           },
         };
       }
