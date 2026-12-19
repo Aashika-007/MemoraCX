@@ -14,7 +14,7 @@ import type {
   Memory,
   MemoryCategory,
 } from '../types/memoracx';
-import { runAiSupportPipeline } from '../lib/aiClient';
+import { runCustomerAiSupport } from '../lib/aiClient';
 import {
   appendConversationMessage,
   createConversation,
@@ -25,17 +25,6 @@ import {
   listMemories,
 } from '../lib/firestoreService';
 import { MagneticButton, TiltGlassCard } from './MotionPrimitives';
-
-const CUSTOMER_DEFAULT_CONFIG = {
-  groqModel: 'llama-3.3-70b-versatile' as const,
-  temperature: 0.35,
-  maxTokens: 1024,
-  systemPrompt:
-    'You are MemoraCX, a concise and helpful AI customer support assistant. Ground replies in the signed-in customer’s saved memories only.',
-  recallTopK: 5,
-  recallThreshold: 0.42,
-  memoryEnabled: true,
-};
 
 interface CustomerPortalProps {
   profile: Customer;
@@ -178,14 +167,9 @@ export function CustomerPortal({
 
       const currentHistory =
         conversations.find((c) => c.id === targetId)?.messages ?? [];
-      const aiRes = await runAiSupportPipeline({
-        customerId: profile.id,
-        customerName: profile.name,
+      const aiRes = await runCustomerAiSupport({
         message: content,
         history: currentHistory,
-        memories,
-        knowledgeMatches: [],
-        config: CUSTOMER_DEFAULT_CONFIG,
         autoRetain: true,
       });
 
@@ -194,7 +178,7 @@ export function CustomerPortal({
         authorId: profile.id,
         role: 'assistant',
         content: aiRes.reply,
-        recalledMemoryIds: aiRes.usedMemories.slice(0, 5).map((m) => m.memory.id),
+        recalledMemoryIds: aiRes.recalledMemoryRefs.slice(0, 5).map((m) => m.id),
       });
 
       // Selectively retain durable facts extracted by the backend

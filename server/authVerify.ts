@@ -1,25 +1,36 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkFirestoreAdminDoc } from './firestoreRest.js';
 
 interface FirebaseProjectConfig {
   projectId: string;
 }
 
-interface VerifiedFirebaseToken {
+export interface VerifiedFirebaseToken {
   uid: string;
   email: string;
   emailVerified: boolean;
   isAdmin: boolean;
+  idToken: string;
 }
 
-const BOOTSTRAPPED_ADMIN_EMAIL = 'b.aashikareddy123@gmail.com';
+const DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL = 'b.aashikareddy123@gmail.com';
 const CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
 let cachedProjectId: string | null = null;
 let cachedCerts: Record<string, string> = {};
 let certsExpiresAt = 0;
+
+// Short-lived cache for delegated /admins/{uid} lookups to limit Firestore reads
+const adminDocCache = new Map<string, { isAdmin: boolean; expiresAt: number }>();
+
+function getBootstrappedAdminEmail(): string {
+  return (process.env.BOOTSTRAPPED_ADMIN_EMAIL || DEFAULT_BOOTSTRAPPED_ADMIN_EMAIL)
+    .trim()
+    .toLowerCase();
+}
 
 function getProjectId(): string {
   if (cachedProjectId) return cachedProjectId;
@@ -69,14 +80,49 @@ export function sanitizeIdentifier(raw: string): string {
   return raw.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
 }
 
+export function isValidIdentifier(raw: unknown): raw is string {
+  return (
+    typeof raw === 'string' &&
+    raw.length >= 1 &&
+    raw.length <= 128 &&
+    /^[a-zA-Z0-9_-]+$/.test(raw)
+  );
+}
+
 export function buildIsolatedBankId(customerId: string): string {
   const safe = sanitizeIdentifier(customerId).toLowerCase() || 'unknown';
   return `memoracx-customer-${safe}`.slice(0, 160);
 }
 
+async function resolveAdminStatus(
+  uid: string,
+  email: string,
+  emailVerified: boolean,
+  idToken: string
+): Promise<boolean> {
+  if (!emailVerified) return false;
+  if (email === getBootstrappedAdminEmail()) return true;
+
+  const now = Date.now();
+  const cached = adminDocCache.get(uid);
+  if (cached && cached.expiresAt > now) {
+    return cached.isAdmin;
+  }
+
+  const isDelegatedAdmin = await checkFirestoreAdminDoc(uid, idToken);
+  if (adminDocCache.size > 1000) {
+    for (const [k, v] of adminDocCache.entries()) {
+      if (v.expiresAt <= now) adminDocCache.delete(k);
+    }
+  }
+  adminDocCache.set(uid, { isAdmin: isDelegatedAdmin, expiresAt: now + 30_000 });
+  return isDelegatedAdmin;
+}
+
 /**
  * Cryptographically verifies a Firebase Auth RS256 ID token against Google's
- * public x509 certificates without requiring a private service account key.
+ * public x509 certificates without requiring a private service account key,
+ * and checks both bootstrapped and Firestore-delegated admin privileges.
  */
 export async function verifyFirebaseBearerToken(
   authHeader: string | undefined
@@ -119,7 +165,6 @@ export async function verifyFirebaseBearerToken(
   let certs = await getGoogleCerts(false);
   let certPem = certs[header.kid];
   if (!certPem) {
-    // Handle Google key rotation gracefully once
     certs = await getGoogleCerts(true);
     certPem = certs[header.kid];
   }
@@ -152,16 +197,23 @@ export async function verifyFirebaseBearerToken(
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
     throw new Error('Invalid token issued-at timestamp.');
   }
+  if (
+    typeof payload.auth_time === 'number' &&
+    payload.auth_time > nowSec + 300
+  ) {
+    throw new Error('Invalid token auth_time claim.');
+  }
 
+  const uid = sanitizeIdentifier(payload.sub);
   const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : '';
   const emailVerified = payload.email_verified === true;
-  const isAdmin =
-    emailVerified && email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+  const isAdmin = await resolveAdminStatus(uid, email, emailVerified, token);
 
   return {
-    uid: sanitizeIdentifier(payload.sub),
+    uid,
     email,
     emailVerified,
     isAdmin,
+    idToken: token,
   };
 }

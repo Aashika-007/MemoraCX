@@ -63,7 +63,6 @@ import {
   updateCustomerStatus,
   updateKnowledgeDocRecord,
   updateMemoryDoc,
-  uploadKnowledgeFileToStorage,
 } from './lib/firestoreService';
 import {
   removeTrustedKnowledgeDoc,
@@ -847,42 +846,77 @@ export default function App() {
     showToast(`Thread marked ${status}`);
   };
 
-  const handleAddKnowledgeDoc = async (docItem: KnowledgeDoc, rawFile?: File | null) => {
-    let finalDoc = docItem;
-    let storageNote = '';
-
-    if (fbUser && isAdmin && rawFile) {
-      try {
-        const uploaded = await uploadKnowledgeFileToStorage(docItem.id, rawFile);
-        finalDoc = { ...finalDoc, storagePath: uploaded.storagePath };
-      } catch {
-        storageNote = ' (metadata & vectors saved; Storage bucket not yet enabled)';
-      }
-    }
-
-    setKnowledgeDocs((prev) => [finalDoc, ...prev]);
+  const handleAddKnowledgeDoc = async (docItem: KnowledgeDoc) => {
+    setKnowledgeDocs((prev) => [docItem, ...prev]);
     if (fbUser && isAdmin) {
       try {
-        await createKnowledgeDocRecord(finalDoc);
-        if (finalDoc.chunks.length > 0) {
-          await saveKnowledgeChunks(finalDoc.id, finalDoc.chunks);
+        await createKnowledgeDocRecord(docItem);
+        if (docItem.chunks.length > 0) {
+          await saveKnowledgeChunks(docItem.id, docItem.chunks);
         }
         void recordAuditLog({
           eventType: 'kb_upload',
-          summary: `Indexed ${finalDoc.title} (${finalDoc.chunkCount} chunks)`,
-          docId: finalDoc.id,
-          tokensUsed: finalDoc.tokenCount,
-          provider: finalDoc.embeddingProvider || 'local-dense-hash',
-          status: storageNote ? 'warning' : 'ok',
+          summary: `Uploaded ${docItem.title} (${docItem.processingStatus || docItem.status})`,
+          docId: docItem.id,
+          tokensUsed: docItem.tokenCount,
+          provider: docItem.ingestMode || docItem.embeddingProvider || 'local-indexed',
+          status:
+            docItem.processingStatus === 'Failed'
+              ? 'error'
+              : docItem.processingStatus === 'Pending' || docItem.processingStatus === 'Processing'
+                ? 'warning'
+                : 'ok',
         });
-        showToast(`Document indexed & saved${storageNote}`);
+        showToast(
+          docItem.processingStatus === 'Ready'
+            ? `Uploaded & indexed ${docItem.fileName}`
+            : docItem.processingStatus === 'Failed'
+              ? `Upload saved with error: ${docItem.fileName}`
+              : `Submitted ${docItem.fileName} (${docItem.processingStatus})`
+        );
         return;
-      } catch {
-        // Keep local index if Firestore write fails
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? `Saved locally; Firestore write failed: ${err.message}`
+            : 'Saved locally; unable to persist metadata to Firestore'
+        );
+        return;
       }
     }
-    showToast(`Indexed ${finalDoc.fileName}`);
+    showToast(`Uploaded ${docItem.fileName}`);
   };
+
+  const handleUpdateKnowledgeDocStatus = useCallback(
+    async (docId: string, updates: Partial<KnowledgeDoc>) => {
+      setKnowledgeDocs((prev) =>
+        prev.map((d) =>
+          d.id === docId
+            ? {
+                ...d,
+                ...updates,
+                updatedAt: 'Just now',
+              }
+            : d
+        )
+      );
+      if (fbUser && isAdmin) {
+        try {
+          await updateKnowledgeDocRecord(docId, {
+            status: updates.status,
+            processingStatus: updates.processingStatus,
+            processingError: updates.processingError,
+            previewText: updates.previewText,
+            hindsightDocId: updates.hindsightDocId,
+            operationId: updates.operationId,
+          });
+        } catch {
+          // Non-blocking status sync failure
+        }
+      }
+    },
+    [fbUser, isAdmin]
+  );
 
   const handleReindexKnowledgeDoc = async (
     docId: string,
@@ -890,11 +924,12 @@ export default function App() {
   ) => {
     const target = knowledgeDocs.find((d) => d.id === docId);
     if (!target) return;
+    const hasChunks = (updated?.chunks ?? target.chunks).length > 0;
     const merged: KnowledgeDoc = {
       ...target,
       ...updated,
-      status:
-        (updated?.chunks ?? target.chunks).length > 0 ? 'Indexed' : 'Needs Review',
+      status: hasChunks ? 'Indexed' : 'Needs Review',
+      processingStatus: updated?.processingStatus ?? (hasChunks ? 'Ready' : 'Failed'),
       updatedAt: 'Just now',
     };
     setKnowledgeDocs((prev) =>
@@ -904,6 +939,8 @@ export default function App() {
       try {
         await updateKnowledgeDocRecord(docId, {
           status: merged.status,
+          processingStatus: merged.processingStatus,
+          processingError: merged.processingError,
           chunkCount: merged.chunkCount,
           tokenCount: merged.tokenCount,
           previewText: merged.previewText,
@@ -913,7 +950,7 @@ export default function App() {
         }
         void recordAuditLog({
           eventType: 'kb_upload',
-          summary: `Re-indexed ${merged.title} (${merged.chunkCount} chunks)`,
+          summary: `Re-indexed ${merged.title} (${merged.chunkCount} passages)`,
           docId: merged.id,
           tokensUsed: merged.tokenCount,
           provider: merged.embeddingProvider || 'local-dense-hash',
@@ -942,6 +979,7 @@ export default function App() {
   };
 
   const handleDeleteKnowledgeDoc = async (docId: string) => {
+    const target = knowledgeDocs.find((d) => d.id === docId);
     setKnowledgeDocs((prev) => prev.filter((d) => d.id !== docId));
     if (fbUser && isAdmin) {
       try {
@@ -949,7 +987,7 @@ export default function App() {
       } catch {
         // Ignore seed-only records
       }
-      removeTrustedKnowledgeDoc(docId).catch(() => {});
+      removeTrustedKnowledgeDoc(docId, target?.hindsightDocId).catch(() => {});
     }
     showToast('Document removed from Knowledge Base');
   };
@@ -1536,8 +1574,10 @@ export default function App() {
                     {activeSection === 'knowledge' && (
                       <KnowledgeBaseView
                         docs={knowledgeDocs}
+                        loading={dataLoading}
                         adminEmail={fbUser.email}
                         onAddDoc={handleAddKnowledgeDoc}
+                        onUpdateDocStatus={handleUpdateKnowledgeDocStatus}
                         onReindexDoc={handleReindexKnowledgeDoc}
                         onDeleteDoc={handleDeleteKnowledgeDoc}
                         onLogKbRetrieval={handleLogKbRetrieval}

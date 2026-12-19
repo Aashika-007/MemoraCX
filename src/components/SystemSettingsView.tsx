@@ -130,7 +130,7 @@ export function SystemSettingsView({
   );
 
   const assembledPromptWithKb = useMemo(() => {
-    if (serverResult) return serverResult.assembledPrompt;
+    if (serverResult?.assembledPrompt) return serverResult.assembledPrompt;
     const kbBlock =
       kbMatches.length > 0
         ? kbMatches
@@ -169,15 +169,13 @@ export function SystemSettingsView({
     try {
       const res = await runAiSupportPipeline({
         customerId: testCustomerId,
-        customerName: selectedCustomer?.name ?? 'Customer',
         message: query,
         history: simHistory,
-        memories: memories.filter((m) => m.customerId === testCustomerId),
-        knowledgeMatches: kbMatches,
         config: draft,
         autoRetain: false,
       });
       setServerResult(res);
+      const usedMems = res.usedMemories ?? [];
       const stamp = new Date().toLocaleTimeString([], {
         hour: '2-digit',
         minute: '2-digit',
@@ -191,13 +189,13 @@ export function SystemSettingsView({
           role: 'assistant',
           content: res.reply,
           timestamp: stamp,
-          recalledMemoryIds: res.usedMemories.map((u) => u.memory.id),
+          recalledMemoryIds: res.recalledMemoryRefs.map((u) => u.id),
         },
       ]);
       onLogRetrieval(
         testCustomerId,
         query,
-        res.usedMemories.map((u) => ({
+        usedMems.map((u) => ({
           memory: u.memory,
           score: u.score,
           passedThreshold: u.passedThreshold,
@@ -559,10 +557,10 @@ export function SystemSettingsView({
                 Bank: {serverResult?.bankId || selectedCustomer?.bankId || `memoracx-customer-${testCustomerId}`}
               </span>
               <span className="font-mono tabular">
-                {(serverResult ? serverResult.usedMemories.length : testResult.usedMemories.length)}/
-                {(serverResult ? serverResult.matches.length : testResult.matches.length)} matched · ~
+                {(serverResult ? (serverResult.usedMemories ?? []).length : testResult.usedMemories.length)}/
+                {(serverResult ? (serverResult.matches ?? []).length : testResult.matches.length)} matched · ~
                 {serverResult?.estimatedTokens ?? testResult.estimatedTokens} tokens
-                {serverResult ? ` · ${serverResult.latencyMs}ms` : ''}
+                {serverResult?.latencyMs !== undefined ? ` · ${serverResult.latencyMs}ms` : ''}
                 {testRunAt ? ` · Run at ${testRunAt}` : ''}
               </span>
             </div>
@@ -781,9 +779,9 @@ export function SystemSettingsView({
                           })}
                         </div>
                       )}
-                    {serverResult.warnings.length > 0 && (
+                    {(serverResult.warnings ?? []).length > 0 && (
                       <p className="text-[11px] text-[#fcd34d]">
-                        {serverResult.warnings[0]}
+                        {serverResult.warnings?.[0]}
                       </p>
                     )}
                   </div>

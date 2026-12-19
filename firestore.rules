@@ -182,6 +182,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'title', 'fileName', 'fileType', 'category', 'sizeBytes',
           'status', 'chunkCount', 'tokenCount', 'previewText', 'storagePath',
+          'storageKey', 'orgId', 'bankId', 'hindsightDocId', 'operationId',
+          'processingStatus', 'processingError', 'uploaderId', 'mimeType', 'ingestMode',
           'uploadedBy', 'recallCount', 'createdAt', 'updatedAt'
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
@@ -194,6 +196,16 @@ service cloud.firestore {
         && data.tokenCount is int && data.tokenCount >= 0 && data.tokenCount <= 1000000
         && data.previewText is string && data.previewText.size() <= 2000
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 300))
+        && (!('storageKey' in data) || (data.storageKey is string && data.storageKey.size() <= 180))
+        && (!('orgId' in data) || (data.orgId is string && data.orgId.size() >= 1 && data.orgId.size() <= 64 && data.orgId.matches('^[a-zA-Z0-9_\\-]+$')))
+        && (!('bankId' in data) || (data.bankId is string && data.bankId.size() >= 1 && data.bankId.size() <= 160 && data.bankId.matches('^[a-zA-Z0-9_\\-]+$')))
+        && (!('hindsightDocId' in data) || (data.hindsightDocId is string && data.hindsightDocId.size() <= 160))
+        && (!('operationId' in data) || (data.operationId is string && data.operationId.size() <= 160))
+        && (!('processingStatus' in data) || data.processingStatus in ['Pending', 'Processing', 'Ready', 'Failed'])
+        && (!('processingError' in data) || (data.processingError is string && data.processingError.size() <= 500))
+        && (!('uploaderId' in data) || (data.uploaderId is string && data.uploaderId.size() <= 128))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120))
+        && (!('ingestMode' in data) || data.ingestMode in ['hindsight-kb', 'local-indexed'])
         && data.uploadedBy is string && data.uploadedBy.size() >= 1 && data.uploadedBy.size() <= 128
         && data.recallCount is int && data.recallCount >= 0 && data.recallCount <= 1000000
         && data.createdAt is timestamp
@@ -257,7 +269,14 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          (isOwner(userId) && incoming().role == 'customer' && incoming().status == 'Active')
+          (isOwner(userId)
+            && incoming().role == 'customer'
+            && incoming().status == 'Active'
+            && incoming().plan == 'Starter'
+            && incoming().resolvedCount == 0
+            && incoming().conversationCount == 0
+            && incoming().bankId == 'memoracx-customer-' + userId.lower()
+            && (!('email' in request.auth.token) || incoming().email == request.auth.token.email))
           || (isAdmin() && incoming().role == 'customer')
         );
       allow update: if isValidId(userId)
@@ -289,7 +308,14 @@ service cloud.firestore {
         && isVerified()
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (incoming().ownerId == request.auth.uid || isAdmin());
+        && (
+          (incoming().ownerId == request.auth.uid
+            && incoming().status == 'Open'
+            && incoming().messageCount == 0
+            && incoming().aiMessageCount == 0
+            && (!('email' in request.auth.token) || incoming().customerEmail == request.auth.token.email))
+          || isAdmin()
+        );
       allow update: if isValidId(conversationId)
         && isValidConversation(incoming())
         && isVerified()
@@ -301,6 +327,8 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'category', 'csatRating', 'handoffRequested', 'handoffAgent', 'messageCount', 'aiMessageCount', 'updatedAt']))
           || (isOwner(existing().ownerId)
             && incoming().status == existing().status
+            && incoming().messageCount >= existing().messageCount
+            && incoming().aiMessageCount >= existing().aiMessageCount
             && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'csatRating', 'handoffRequested', 'messageCount', 'aiMessageCount', 'updatedAt']))
         );
       allow delete: if isValidId(conversationId) && (isAdmin() || (isVerified() && existing().ownerId == request.auth.uid));
@@ -337,7 +365,13 @@ service cloud.firestore {
         && isVerified()
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isAdmin() || incoming().customerId == request.auth.uid);
+        && (
+          isAdmin()
+          || (incoming().customerId == request.auth.uid
+            && incoming().bankId == 'memoracx-customer-' + request.auth.uid.lower()
+            && incoming().pinned == false
+            && incoming().recallCount == 0)
+        );
       allow update: if isValidId(memoryId)
         && isValidMemory(incoming())
         && isVerified()
@@ -409,7 +443,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'category', 'status', 'chunkCount', 'tokenCount',
-          'previewText', 'storagePath', 'recallCount', 'updatedAt'
+          'previewText', 'storagePath', 'storageKey', 'hindsightDocId', 'operationId',
+          'processingStatus', 'processingError', 'recallCount', 'updatedAt'
         ]);
       allow delete: if isValidId(docId) && isAdmin();
 

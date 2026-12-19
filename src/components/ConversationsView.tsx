@@ -188,12 +188,8 @@ export function ConversationsView({
     try {
       const result = await runAiSupportPipeline({
         customerId: activeConversation.customerId,
-        customerName:
-          activeCustomer?.name ?? activeConversation.customerName ?? 'Customer',
         message: text,
         history: activeConversation.messages,
-        memories: customerMemories,
-        knowledgeMatches: kbMatches,
         config: systemConfig,
         autoRetain: false,
       });
@@ -207,17 +203,21 @@ export function ConversationsView({
       ) {
         onUpdateMeta(activeConversation.id, { category: result.autoCategory });
       }
+      const serverCitedDocIds =
+        result.sources.length > 0
+          ? result.sources.map((s) => s.id)
+          : Array.from(new Set(kbMatches.map((k) => k.doc.id)));
       onSendMessage(
         activeConversation.id,
         text,
-        result.usedMemories.map((m) => m.memory.id),
+        result.recalledMemoryRefs.map((m) => m.id),
         result.reply,
-        Array.from(new Set(kbMatches.map((k) => k.doc.id))),
+        serverCitedDocIds,
         {
-          provider: result.provider,
-          bankId: result.bankId,
-          latencyMs: result.latencyMs,
-          recallSource: result.recallSource,
+          provider: result.provider ?? 'server-pipeline',
+          bankId: result.bankId ?? '',
+          latencyMs: result.latencyMs ?? 0,
+          recallSource: result.recallSource ?? 'firestore-isolated',
           tokensUsed: result.estimatedTokens,
           autoCategory: result.autoCategory,
           insufficientKnowledge: result.insufficientKnowledge,
@@ -678,9 +678,9 @@ export function ConversationsView({
                     </div>
                   )}
 
-                  {lastTrace.warnings.length > 0 && (
+                  {(lastTrace.warnings ?? []).length > 0 && (
                     <p className="mt-1.5 text-[11px] text-[#fcd34d]">
-                      {lastTrace.warnings[0]}
+                      {lastTrace.warnings?.[0]}
                     </p>
                   )}
                 </div>

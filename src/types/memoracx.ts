@@ -39,12 +39,16 @@ export type KnowledgeCategory =
 
 export type KnowledgeStatus = 'Indexed' | 'Processing' | 'Needs Review';
 
+export type KnowledgeProcessingStatus = 'Pending' | 'Processing' | 'Ready' | 'Failed';
+
 export interface KnowledgeChunk {
   id: string;
   index: number;
   heading: string;
   text: string;
   tokenCount: number;
+  page?: number;
+  section?: string;
   embedding?: number[];
 }
 
@@ -56,6 +60,16 @@ export interface KnowledgeDoc {
   category: KnowledgeCategory;
   sizeBytes: number;
   status: KnowledgeStatus;
+  processingStatus?: KnowledgeProcessingStatus;
+  processingError?: string;
+  orgId?: string;
+  bankId?: string;
+  storageKey?: string;
+  hindsightDocId?: string;
+  operationId?: string;
+  uploaderId?: string;
+  mimeType?: string;
+  ingestMode?: 'hindsight-kb' | 'local-indexed';
   chunkCount: number;
   tokenCount: number;
   previewText: string;

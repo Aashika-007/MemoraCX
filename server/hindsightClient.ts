@@ -1,3 +1,5 @@
+import { stripTrailingSlashes } from './securityMiddleware.js';
+
 export interface MemoryRecordInput {
   id: string;
   customerId: string;
@@ -51,7 +53,7 @@ function isPrivateOrMetadataHost(hostname: string): boolean {
   return false;
 }
 
-function getValidatedHindsightBaseUrl(): string | null {
+export function getValidatedHindsightBaseUrl(): string | null {
   const raw = (process.env.HINDSIGHT_BASE_URL || '').trim();
   if (!raw) return null;
   try {
@@ -62,7 +64,7 @@ function getValidatedHindsightBaseUrl(): string | null {
     }
     if (parsed.username || parsed.password) return null;
     if (isPrivateOrMetadataHost(parsed.hostname)) return null;
-    return raw.replace(/\/+$/, '');
+    return stripTrailingSlashes(raw, 512);
   } catch {
     return null;
   }
@@ -232,6 +234,10 @@ export async function recallFromHindsight(
 
     const remoteItems: RecalledMemoryItem[] = (data.results || [])
       .filter((r) => typeof (r.text || r.content) === 'string')
+      .filter((r) => {
+        const metaCust = r.metadata?.customerId;
+        return typeof metaCust !== 'string' || !metaCust || metaCust === customerId;
+      })
       .map((r, idx) => {
         const text = String(r.text || r.content || '').slice(0, 2000);
         const rawScore = typeof r.score === 'number' ? r.score : 0.78;

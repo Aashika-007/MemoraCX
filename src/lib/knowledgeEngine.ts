@@ -41,6 +41,110 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const XML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&apos;': "'",
+};
+
+const PDF_ESCAPE_MAP: Record<string, string> = {
+  n: '\n',
+  r: ' ',
+  t: ' ',
+  '(': '(',
+  ')': ')',
+  '\\': '\\',
+};
+
+/**
+ * Single-pass XML entity decoder: prevents double-unescaping sequences such as
+ * `&amp;lt;script&amp;gt;` into `<script>`.
+ */
+export function decodeXmlEntitiesOnce(raw: string): string {
+  return raw.replace(/&(amp|lt|gt|quot|apos);/g, (entity) => XML_ENTITY_MAP[entity] ?? entity);
+}
+
+/**
+ * Single-pass PDF literal string unescaper: preserves `\\n` as literal `\n`
+ * rather than double-unescaping it into a newline.
+ */
+export function unescapePdfLiteralOnce(inner: string): string {
+  return inner.replace(/\\([nrt()\\])/g, (_match, ch: string) => PDF_ESCAPE_MAP[ch] ?? ch);
+}
+
+function normalizeExtractedPlainText(raw: string): string {
+  let clean = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127)) {
+      clean += raw[i];
+    } else {
+      clean += ' ';
+    }
+  }
+  return clean
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Extracts plain text from WordprocessingML (`word/document.xml`).
+ * Prefers the browser's native XML DOMParser (which decodes XML entities
+ * exactly once and never executes scripts or mixes attributes into text),
+ * with a safe single-pass fallback for non-DOM runtimes.
+ */
+export function extractPlainTextFromDocxXml(xml: string): string {
+  if (!xml) return '';
+
+  if (typeof DOMParser !== 'undefined') {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xml, 'application/xml');
+    const parseError = doc.getElementsByTagName('parsererror')[0];
+    if (!parseError) {
+      const paragraphs = Array.from(doc.getElementsByTagNameNS('*', 'p'));
+      if (paragraphs.length > 0) {
+        const lines = paragraphs
+          .map((p) => {
+            const runs = Array.from(p.getElementsByTagNameNS('*', 't'));
+            const text = runs.length > 0
+              ? runs.map((t) => t.textContent ?? '').join(' ')
+              : (p.textContent ?? '');
+            return normalizeExtractedPlainText(text);
+          })
+          .filter(Boolean);
+        return lines.join('\n\n').trim();
+      }
+      return normalizeExtractedPlainText(doc.documentElement?.textContent ?? '');
+    }
+  }
+
+  // Safe non-DOM fallback: read <w:t> contents per paragraph and decode once
+  const paragraphBlocks = xml.split(/<\/w:p>/i);
+  const lines = paragraphBlocks
+    .map((block) => {
+      const wtMatches = block.match(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/gi);
+      if (wtMatches && wtMatches.length > 0) {
+        const joined = wtMatches
+          .map((node) => {
+            const start = node.indexOf('>');
+            const end = node.lastIndexOf('<');
+            const inner = start >= 0 && end > start ? node.slice(start + 1, end) : '';
+            return decodeXmlEntitiesOnce(inner);
+          })
+          .join(' ');
+        return normalizeExtractedPlainText(joined);
+      }
+      return normalizeExtractedPlainText(decodeXmlEntitiesOnce(block.replace(/<[^>]*>/g, ' ')));
+    })
+    .filter(Boolean);
+
+  return lines.join('\n\n').trim();
+}
+
 /**
  * Lightweight browser-native ZIP entry reader for extracting word/document.xml
  * text from standard uncompressed or deflate-raw DOCX archives.
@@ -59,9 +163,10 @@ async function extractDocxText(buffer: ArrayBuffer): Promise<string> {
     const extraLen = view.getUint16(offset + 28, true);
     const nameStart = offset + 30;
     const dataStart = nameStart + nameLen + extraLen;
+    if (nameStart + nameLen > bytes.length || dataStart + compSize > bytes.length) break;
     const entryName = new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLen));
 
-    if (entryName === 'word/document.xml' && compSize > 0 && dataStart + compSize <= bytes.length) {
+    if (entryName === 'word/document.xml' && compSize > 0) {
       const slice = bytes.subarray(dataStart, dataStart + compSize);
       let xml = '';
       if (method === 0) {
@@ -74,16 +179,7 @@ async function extractDocxText(buffer: ArrayBuffer): Promise<string> {
         xml = await new Response(ds.readable).text();
       }
       if (xml) {
-        return xml
-          .replace(/<\/w:p>/g, '\n\n')
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/&amp;/g, '&')
-          .replace(/&lt;/g, '<')
-          .replace(/&gt;/g, '>')
-          .replace(/&quot;/g, '"')
-          .replace(/[ \t]+/g, ' ')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
+        return extractPlainTextFromDocxXml(xml);
       }
     }
 
@@ -99,13 +195,13 @@ async function extractDocxText(buffer: ArrayBuffer): Promise<string> {
 function extractPdfText(buffer: ArrayBuffer): string {
   const raw = new TextDecoder('latin1').decode(new Uint8Array(buffer));
   const fragments: string[] = [];
-  const tjMatches = raw.match(/\(([^()\\]{3,}(?:\\.[^()\\]*)*)\)\s*Tj/g) ?? [];
+  const tjMatches = raw.match(/\((?:\\.|[^\\()])+\)\s*Tj/g) ?? [];
   for (const m of tjMatches) {
     const inner = m.replace(/^\(/, '').replace(/\)\s*Tj$/, '');
-    const cleaned = inner.replace(/\\n/g, '\n').replace(/\\([()\\])/g, '$1').trim();
+    const cleaned = normalizeExtractedPlainText(unescapePdfLiteralOnce(inner));
     if (/[a-zA-Z0-9]{2,}/.test(cleaned)) fragments.push(cleaned);
   }
-  return fragments.join(' ').replace(/\s+/g, ' ').trim();
+  return normalizeExtractedPlainText(fragments.join(' '));
 }
 
 export async function extractDocumentContent(file: File): Promise<ExtractedDocumentResult> {

@@ -402,6 +402,48 @@
           "type": "string",
           "maxLength": 300
         },
+        "storageKey": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "orgId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bankId": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hindsightDocId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "operationId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "processingStatus": {
+          "type": "string",
+          "enum": ["Pending", "Processing", "Ready", "Failed"]
+        },
+        "processingError": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "uploaderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ingestMode": {
+          "type": "string",
+          "enum": ["hindsight-kb", "local-indexed"]
+        },
         "uploadedBy": {
           "type": "string",
           "maxLength": 128

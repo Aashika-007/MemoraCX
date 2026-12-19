@@ -9,6 +9,8 @@ export interface KbChunkInput {
   heading: string;
   text: string;
   tokenCount: number;
+  page?: number;
+  section?: string;
   embedding?: number[];
 }
 
@@ -19,6 +21,8 @@ export interface KbVectorMatch {
   chunkId: string;
   heading: string;
   text: string;
+  page?: number;
+  section?: string;
   score: number;
   embeddingProvider: string;
 }
@@ -258,6 +262,8 @@ export async function searchKnowledgeVectors(
         chunkId: chunk.id,
         heading: chunk.heading,
         text: chunk.text,
+        ...(typeof chunk.page === 'number' ? { page: chunk.page } : {}),
+        ...(chunk.section ? { section: chunk.section } : {}),
         score: blended,
         embeddingProvider: provider,
       });

@@ -35,6 +35,7 @@ import type {
   KnowledgeChunk,
   KnowledgeDoc,
   KnowledgeDocType,
+  KnowledgeProcessingStatus,
   KnowledgeStatus,
   Memory,
   MemoryCategory,
@@ -699,12 +700,17 @@ export async function listKnowledgeChunks(docId: string): Promise<KnowledgeChunk
           embedding = undefined;
         }
       }
+      const heading = String(data.heading || 'Section');
+      const pageMatch = heading.match(/\bPage\s+(\d+)\b/i);
+      const page = pageMatch ? Number(pageMatch[1]) : undefined;
       return {
         id: d.id,
         index: Number(data.index || 1),
-        heading: String(data.heading || 'Section'),
+        heading,
         text: String(data.text || ''),
         tokenCount: Number(data.tokenCount || 0),
+        page,
+        section: heading,
         embedding,
       };
     });
@@ -724,10 +730,15 @@ export async function saveKnowledgeChunks(
     const embeddingJson = Array.isArray(chunk.embedding) && chunk.embedding.length > 0
       ? JSON.stringify(chunk.embedding).slice(0, 3950)
       : undefined;
+    const baseHeading = (chunk.heading || chunk.section || 'Section').trim();
+    const headingWithRef =
+      chunk.page && !/\bpage\s+\d+/i.test(baseHeading)
+        ? `Page ${chunk.page} · ${baseHeading}`
+        : baseHeading;
     try {
       await setDoc(doc(db, 'knowledgeDocs', safeDocId, 'chunks', safeChunkId), {
         index: Math.max(1, Math.round(chunk.index)),
-        heading: (chunk.heading || 'Section').slice(0, 120),
+        heading: headingWithRef.slice(0, 120),
         text: (chunk.text || ' ').slice(0, 2000),
         tokenCount: Math.max(0, Math.round(chunk.tokenCount)),
         ...(embeddingJson ? { embeddingJson } : {}),
@@ -739,10 +750,35 @@ export async function saveKnowledgeChunks(
   }
 }
 
+const ALLOWED_KB_EXTENSIONS = new Set(['.pdf', '.docx', '.txt', '.md', '.markdown']);
+const ALLOWED_KB_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'text/plain',
+  'text/markdown',
+  'text/x-markdown',
+  '',
+]);
+const MAX_KB_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+
 export async function uploadKnowledgeFileToStorage(
   docId: string,
   file: File
 ): Promise<{ storagePath: string }> {
+  if (file.size <= 0 || file.size > MAX_KB_UPLOAD_BYTES) {
+    throw new Error('Knowledge base uploads must be between 1 byte and 10 MB.');
+  }
+  const lowerName = file.name.toLowerCase();
+  const dotIdx = lowerName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : '';
+  if (!ALLOWED_KB_EXTENSIONS.has(ext)) {
+    throw new Error('Unsupported file format. Only PDF, DOCX, TXT, and MD files are allowed.');
+  }
+  const normalizedMime = (file.type || '').toLowerCase();
+  if (!ALLOWED_KB_MIME_TYPES.has(normalizedMime)) {
+    throw new Error('Unsupported file MIME type for knowledge base upload.');
+  }
+
   const safeDocId = sanitizeId(docId);
   const safeName = file.name
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
@@ -751,7 +787,7 @@ export async function uploadKnowledgeFileToStorage(
   const storagePath = `knowledge/${safeDocId}/${safeName}`;
   const targetRef = storageRef(storage, storagePath);
   await uploadBytes(targetRef, file, {
-    contentType: file.type || 'application/octet-stream',
+    contentType: normalizedMime || 'application/octet-stream',
   });
   return { storagePath };
 }
@@ -778,6 +814,18 @@ export async function listKnowledgeDocs(): Promise<KnowledgeDoc[]> {
             ]
           : [];
         const hasVectors = subChunks.some((c) => Array.isArray(c.embedding) && c.embedding.length > 0);
+        const legacyStatus = (data.status as KnowledgeStatus) || 'Indexed';
+        const processingStatus: KnowledgeProcessingStatus =
+          data.processingStatus === 'Pending' ||
+          data.processingStatus === 'Processing' ||
+          data.processingStatus === 'Ready' ||
+          data.processingStatus === 'Failed'
+            ? data.processingStatus
+            : legacyStatus === 'Processing'
+              ? 'Processing'
+              : legacyStatus === 'Needs Review'
+                ? 'Failed'
+                : 'Ready';
         return {
           id: d.id,
           title,
@@ -785,13 +833,31 @@ export async function listKnowledgeDocs(): Promise<KnowledgeDoc[]> {
           fileType: (data.fileType as KnowledgeDocType) || 'TXT',
           category: (data.category as KnowledgeCategory) || 'Policies',
           sizeBytes: Number(data.sizeBytes || 0),
-          status: (data.status as KnowledgeStatus) || 'Indexed',
+          status: legacyStatus,
           chunkCount: Math.max(Number(data.chunkCount || 0), subChunks.length || fallbackChunks.length),
           tokenCount: Number(data.tokenCount || 0),
           previewText: preview,
           chunks: subChunks.length > 0 ? subChunks : fallbackChunks,
           storagePath: data.storagePath ? String(data.storagePath) : undefined,
-          embeddingProvider: hasVectors ? 'vector-indexed' : undefined,
+          storageKey: data.storageKey ? String(data.storageKey) : undefined,
+          orgId: data.orgId ? String(data.orgId) : undefined,
+          bankId: data.bankId ? String(data.bankId) : undefined,
+          hindsightDocId: data.hindsightDocId ? String(data.hindsightDocId) : undefined,
+          operationId: data.operationId ? String(data.operationId) : undefined,
+          processingStatus,
+          processingError: data.processingError ? String(data.processingError) : undefined,
+          uploaderId: data.uploaderId ? String(data.uploaderId) : undefined,
+          mimeType: data.mimeType ? String(data.mimeType) : undefined,
+          ingestMode:
+            data.ingestMode === 'hindsight-kb' || data.ingestMode === 'local-indexed'
+              ? data.ingestMode
+              : undefined,
+          embeddingProvider:
+            data.ingestMode === 'hindsight-kb'
+              ? 'hindsight-kb'
+              : hasVectors
+                ? 'vector-indexed'
+                : undefined,
           uploadedBy: String(data.uploadedBy || 'admin'),
           updatedAt: formatTs(data.updatedAt),
           recallCount: Number(data.recallCount || 0),
@@ -819,6 +885,16 @@ export async function createKnowledgeDocRecord(docItem: KnowledgeDoc): Promise<v
       tokenCount: Math.max(0, Math.round(docItem.tokenCount)),
       previewText: docItem.previewText.slice(0, 2000),
       ...(docItem.storagePath ? { storagePath: docItem.storagePath.slice(0, 300) } : {}),
+      ...(docItem.storageKey ? { storageKey: docItem.storageKey.slice(0, 180) } : {}),
+      ...(docItem.orgId ? { orgId: docItem.orgId.slice(0, 64) } : {}),
+      ...(docItem.bankId ? { bankId: docItem.bankId.slice(0, 160) } : {}),
+      ...(docItem.hindsightDocId ? { hindsightDocId: docItem.hindsightDocId.slice(0, 160) } : {}),
+      ...(docItem.operationId ? { operationId: docItem.operationId.slice(0, 160) } : {}),
+      ...(docItem.processingStatus ? { processingStatus: docItem.processingStatus } : {}),
+      ...(docItem.processingError ? { processingError: docItem.processingError.slice(0, 500) } : {}),
+      ...(docItem.uploaderId ? { uploaderId: docItem.uploaderId.slice(0, 128) } : {}),
+      ...(docItem.mimeType ? { mimeType: docItem.mimeType.slice(0, 120) } : {}),
+      ...(docItem.ingestMode ? { ingestMode: docItem.ingestMode } : {}),
       uploadedBy: docItem.uploadedBy.slice(0, 128) || 'admin',
       recallCount: Math.max(0, Math.round(docItem.recallCount)),
       createdAt: serverTimestamp(),
@@ -837,6 +913,10 @@ export async function updateKnowledgeDocRecord(
     tokenCount?: number;
     previewText?: string;
     recallCount?: number;
+    processingStatus?: KnowledgeProcessingStatus;
+    processingError?: string;
+    hindsightDocId?: string;
+    operationId?: string;
   }
 ): Promise<void> {
   const safeId = sanitizeId(docId);
@@ -847,6 +927,16 @@ export async function updateKnowledgeDocRecord(
   if (typeof updates.tokenCount === 'number') payload.tokenCount = Math.max(0, Math.round(updates.tokenCount));
   if (typeof updates.previewText === 'string') payload.previewText = updates.previewText.slice(0, 2000);
   if (typeof updates.recallCount === 'number') payload.recallCount = Math.max(0, Math.round(updates.recallCount));
+  if (updates.processingStatus) payload.processingStatus = updates.processingStatus;
+  if (typeof updates.processingError === 'string') {
+    payload.processingError = updates.processingError.slice(0, 500);
+  }
+  if (typeof updates.hindsightDocId === 'string') {
+    payload.hindsightDocId = updates.hindsightDocId.slice(0, 160);
+  }
+  if (typeof updates.operationId === 'string') {
+    payload.operationId = updates.operationId.slice(0, 160);
+  }
 
   try {
     await updateDoc(doc(db, 'knowledgeDocs', safeId), payload);
